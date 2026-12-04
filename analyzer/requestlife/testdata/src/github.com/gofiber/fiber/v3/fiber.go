@@ -1,0 +1,77 @@
+// Package fiber is a minimal stub of github.com/gofiber/fiber/v3 for the
+// requestlife analyzer tests: analysistest loads testdata in GOPATH mode, so
+// the real module is out of reach. The analyzer matches types and methods by
+// import path and name, which makes this stub indistinguishable from the real
+// package; Test_RequestScopedMethods_MatchFiberAPI in the analyzer package
+// keeps the method tables honest against the real API. Like the real
+// interfaces, these carry unexported methods so only this package can
+// implement them.
+package fiber
+
+import (
+	"bufio"
+	"mime/multipart"
+
+	"github.com/valyala/fasthttp"
+)
+
+type Ctx interface {
+	AllCookies() map[string]string
+	App() *App
+	Abandon()
+	Authorization() (string, string)
+	BaseURL() string
+	Body() []byte
+	BodyRaw() []byte
+	CookieNames() []string
+	Cookies(key string, defaultValue ...string) string
+	FormFile(key string) (*multipart.FileHeader, error)
+	FullURL() string
+	Get(key string, defaultValue ...string) string
+	GetReqHeaders() map[string][]string
+	GetRespHeader(key string, defaultValue ...string) string
+	Hijack(handler fasthttp.HijackHandler)
+	Method(override ...string) string
+	MultipartForm() (*multipart.Form, error)
+	Next() error
+	Params(key string, defaultValue ...string) string
+	Queries() map[string]string
+	Query(key string, defaultValue ...string) string
+	Req() Req
+	Request() *fasthttp.Request
+	RequestCtx() *fasthttp.RequestCtx
+	Res() Res
+	SendStreamWriter(streamWriter func(*bufio.Writer)) error
+	SendString(body string) error
+	ctxInternal()
+}
+
+type Req interface {
+	Body() []byte
+	Get(key string, defaultValue ...string) string
+	Params(key string, defaultValue ...string) string
+	reqInternal()
+}
+
+type Res interface {
+	GetRespHeader(key string, defaultValue ...string) string
+	SendString(body string) error
+	resInternal()
+}
+
+type App struct {
+	state *State
+}
+
+func (app *App) State() *State { return app.state }
+
+type State struct {
+	dependencies map[string]any
+}
+
+func (s *State) Set(key string, value any) { s.dependencies[key] = value }
+
+func (s *State) Get(key string) (any, bool) {
+	v, ok := s.dependencies[key]
+	return v, ok
+}

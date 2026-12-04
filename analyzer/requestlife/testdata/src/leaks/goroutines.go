@@ -1,0 +1,92 @@
+package leaks
+
+import (
+	"sync"
+
+	fiber "github.com/gofiber/fiber/v3"
+)
+
+var tokenCh = make(chan string, 1)
+
+func captureCtx(c fiber.Ctx) error {
+	go func() { // want `fiber\.Ctx escapes the handler: captured by a goroutine`
+		_ = c.Params("id")
+	}()
+	return c.Next()
+}
+
+func captureDerived(c fiber.Ctx) error {
+	body := c.Body()
+	go func() { // want `result of \(fiber\.Ctx\)\.Body escapes the handler: captured by a goroutine`
+		_ = body
+	}()
+	return c.Next()
+}
+
+func passDerived(c fiber.Ctx) error {
+	process := func(b []byte) { _ = b }
+	go process(c.Body()) // want `result of \(fiber\.Ctx\)\.Body escapes the handler: passed to a goroutine`
+	return c.Next()
+}
+
+func passCtx(c fiber.Ctx) error {
+	go handleLater(c) // want `fiber\.Ctx escapes the handler: passed to a goroutine`
+	return c.Next()
+}
+
+func handleLater(fiber.Ctx) {}
+
+func goMethodValue(c fiber.Ctx) error {
+	go c.Next() // want `fiber\.Ctx escapes the handler: passed to a goroutine`
+	return nil
+}
+
+// waitedGoroutine is reported although the handler waits: the framework
+// gives the goroutine no guarantee, and the proof that the wait covers every
+// path is beyond a static contract.
+func waitedGoroutine(c fiber.Ctx) error {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	id := c.Params("id")
+	go func() { // want `result of \(fiber\.Ctx\)\.Params escapes the handler: captured by a goroutine`
+		defer wg.Done()
+		_ = id
+	}()
+	wg.Wait()
+	return c.Next()
+}
+
+func nestedCapture(c fiber.Ctx) error {
+	token := c.Get("X-Token")
+	run := func() {
+		go func() { // want `result of \(fiber\.Ctx\)\.Get escapes the handler: captured by a goroutine`
+			_ = token
+		}()
+	}
+	run()
+	return c.Next()
+}
+
+func storedClosure(c fiber.Ctx) error {
+	body := c.Body()
+	job := func() { _ = body }
+	go job() // want `result of \(fiber\.Ctx\)\.Body escapes the handler: captured by a goroutine`
+	return c.Next()
+}
+
+func sendOnPackageChannel(c fiber.Ctx) error {
+	tokenCh <- c.Query("token") // want `result of \(fiber\.Ctx\)\.Query escapes the handler: sent on a channel reachable from package-level variable tokenCh`
+	return c.Next()
+}
+
+// capturedSlice taints the captured variable only after the goroutine is
+// launched; the capture is by reference, so the goroutine can observe the
+// later append and the report at the go statement stands.
+func capturedSlice(c fiber.Ctx) error {
+	var tokens []string
+	go func() { // want `result of \(fiber\.Ctx\)\.Params escapes the handler: captured by a goroutine`
+		_ = tokens
+	}()
+	tokens = append(tokens, c.Params("id"))
+	return c.Next()
+}
