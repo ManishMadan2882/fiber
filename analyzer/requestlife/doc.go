@@ -25,24 +25,29 @@
 //   - captures by SendStreamWriter and Hijack callbacks, which run after
 //     the handler returns
 //
-// Request-scoped sources are values of the fiber context types (anything
-// implementing fiber.Ctx, Req or Res, custom contexts included, plus Bind,
-// Redirect and fasthttp.RequestCtx) and the results of the context methods
-// that document their result as only valid within the handler. Results of
-// pooled fasthttp types such as *fasthttp.Request are tracked when the
-// receiver itself is request-scoped, so c.Request().Body() is recognized
-// while the same types used by fiber's HTTP client are not.
+// Request-scoped data starts at parameters of the fiber context types
+// (anything implementing fiber.Ctx, Req or Res, custom contexts included,
+// plus Bind, Redirect and fasthttp.RequestCtx) and extends to everything
+// obtained from them: the results of the context methods and package
+// accessors (fiber.Query, fiber.Params, ...) that document their result as
+// only valid within the handler, and the views strings.TrimPrefix,
+// bytes.Split and similar functions take of such results. Results of pooled
+// fasthttp types such as *fasthttp.Request are tracked when the receiver is
+// request-scoped, so c.Request().Body() is recognized while the same types
+// used by fiber's HTTP client are not. A context the code constructs itself,
+// as tests do, manages its own lifetime and is not tracked.
 //
-// Operations that detach data from the request buffers end the tracking:
-// string/[]byte conversions, string concatenation, appending bytes, and any
-// call whose result the analyzer does not model (strings.Clone,
-// utils.CopyBytes, fmt.Sprintf, ...). Methods that already return detached
-// or app-owned data (Method, BaseURL, FullURL, CookieNames, Route, ...) are
-// never sources.
+// Copying data out of the request buffers ends the tracking: string/[]byte
+// conversions, string concatenation, appending bytes, and calls such as
+// strings.Clone, utils.CopyString or fmt.Sprintf. Assigning the copy back to
+// the variable (id = strings.Clone(id)) clears the variable from that point
+// on. Methods that already return detached or app-owned data (Method,
+// BaseURL, FullURL, CookieNames, Route, ...) are never sources.
 //
 // A function that calls Abandon or ScheduleReclaim — directly or through
 // another function of its package — has opted out of the pooling contract
-// the way the timeout and SSE middlewares do, and is not reported on.
+// the way the timeout and SSE middlewares do, and neither it nor the closures
+// it contains are reported on.
 //
 // # Limitations
 //
@@ -51,9 +56,15 @@
 // contract; a plain string or []byte parameter does not, so a helper that
 // stores its argument in a global is reported only if the analyzer can see
 // request data flowing in at a call site within the same function tree.
-// Writes through pointer parameters and retention by unknown callbacks
-// (time.AfterFunc, custom worker pools) are likewise not proven and not
-// reported.
+// Writes through pointer parameters, stores into method-based containers
+// (sync.Map, caches) and retention by unknown callbacks (time.AfterFunc,
+// custom worker pools) are likewise not proven and not reported. A call the
+// analyzer does not model is assumed to return fresh data, so a function
+// outside the modeled set that returns part of its input hides the leak.
+//
+// Synchronization is not modeled either: request data handed to a goroutine
+// is reported even when the handler waits for the goroutine before
+// returning. Pass a copy instead.
 //
 // # Usage
 //

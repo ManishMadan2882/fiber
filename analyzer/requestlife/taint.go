@@ -3,6 +3,8 @@ package requestlife
 import (
 	"go/token"
 	"go/types"
+	"strconv"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -59,6 +61,38 @@ func (w *witness) reach() string {
 	}
 }
 
+// location is a storage location an address may refer to: a root variable or
+// container, and the path of field selections and element accesses leading
+// into it. A path through a pointer load is unknown, since the pointer may
+// lead anywhere.
+type location struct {
+	root ssa.Value
+	path string
+}
+
+const anyPath = "?"
+
+// overlaps reports whether two paths into the same root can share memory:
+// one contains the other, or either is unknown.
+func overlaps(a, b string) bool {
+	return a == anyPath || b == anyPath || strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+}
+
+// cellWrite records request-scoped data written into a location. store is
+// set for a write of the whole variable in its own function, the one kind of
+// write later writes overwrite; other writes are visible everywhere.
+type cellWrite struct {
+	store *ssa.Store
+	src   *source
+	path  string
+}
+
+type cellKey struct {
+	root  ssa.Value
+	store *ssa.Store
+	path  string
+}
+
 // tracker performs the per-function-tree analysis: a taint pass over the
 // value graph finds everything derived from request-scoped data, an escape
 // pass finds every location that provably outlives the handler, and the
@@ -71,9 +105,11 @@ type tracker struct {
 	instrs []ssa.Instruction
 	loads  []*ssa.UnOp
 
-	val  map[ssa.Value]*source   // request-scoped values
-	cell map[ssa.Value]*source   // address-taken variables holding request-scoped data
-	link map[ssa.Value]ssa.Value // free variable -> captured variable in the parent
+	val      map[ssa.Value]*source     // request-scoped values
+	cells    map[ssa.Value][]cellWrite // request-scoped data written into address-taken variables and containers
+	cellSeen map[cellKey]bool
+	loadLocs map[*ssa.UnOp][]location
+	link     map[ssa.Value]ssa.Value // free variable -> captured variable in the parent
 
 	escapedRoots map[ssa.Value]*witness // variables and containers that outlive the handler
 	escapedVals  map[ssa.Value]*witness // escaped values with no creating instruction in view
@@ -87,7 +123,9 @@ func newTracker(c *contract, fn *ssa.Function) *tracker {
 	tr := &tracker{
 		c:            c,
 		val:          make(map[ssa.Value]*source),
-		cell:         make(map[ssa.Value]*source),
+		cells:        make(map[ssa.Value][]cellWrite),
+		cellSeen:     make(map[cellKey]bool),
+		loadLocs:     make(map[*ssa.UnOp][]location),
 		link:         make(map[ssa.Value]ssa.Value),
 		escapedRoots: make(map[ssa.Value]*witness),
 		escapedVals:  make(map[ssa.Value]*witness),
@@ -121,60 +159,17 @@ func (tr *tracker) collect(fn *ssa.Function) {
 	}
 }
 
-// optsOut reports whether the tree calls Abandon or ScheduleReclaim: the
-// author has taken manual control of the request lifetime, so the pooling
-// contract this analyzer enforces no longer applies.
-func (tr *tracker) optsOut() bool {
-	for _, instr := range tr.instrs {
-		call, ok := instr.(ssa.CallInstruction)
-		if ok && releaseCall(call.Common()) {
-			return true
-		}
-	}
-	return false
-}
-
-// callsAny reports whether the tree makes a static call to one of the given
-// functions, which lets the opt-out spread through package-local helpers.
-func (tr *tracker) callsAny(fns map[*ssa.Function]bool) bool {
-	for _, instr := range tr.instrs {
-		call, ok := instr.(ssa.CallInstruction)
-		if !ok {
-			continue
-		}
-		if callee := call.Common().StaticCallee(); callee != nil && fns[callee] {
-			return true
-		}
-	}
-	return false
-}
-
 // --- taint pass -------------------------------------------------------------
 
-// seedTaint marks every carrier-typed value and every result of a
-// request-scoped method call, then propagates until fixpoint.
+// seedTaint marks every parameter of a context type — the handler's own
+// context, or the receiver of a custom context method — and propagates until
+// fixpoint. Request-scoped data is whatever is reachable from those: a
+// context the code constructed itself, as tests do, manages its own lifetime.
 func (tr *tracker) seedTaint() {
 	for _, fn := range tr.funcs {
 		for _, p := range fn.Params {
-			tr.seedCarrier(p)
-		}
-		for _, fv := range fn.FreeVars {
-			tr.seedCarrier(fv)
-		}
-		for _, b := range fn.Blocks {
-			for _, instr := range b.Instrs {
-				if v, ok := instr.(ssa.Value); ok {
-					tr.seedCarrier(v)
-				}
-				call, ok := instr.(ssa.CallInstruction)
-				if !ok {
-					continue
-				}
-				if label, ok := tr.c.requestScopedCall(call.Common()); ok {
-					if v := call.Value(); v != nil {
-						tr.taint(v, &source{pos: instr.Pos(), label: label, derived: true})
-					}
-				}
+			if tr.c.isCarrier(p.Type()) {
+				tr.taint(p, &source{pos: p.Pos(), label: carrierLabel(p.Type())})
 			}
 		}
 	}
@@ -182,12 +177,6 @@ func (tr *tracker) seedTaint() {
 		v := tr.work[len(tr.work)-1]
 		tr.work = tr.work[:len(tr.work)-1]
 		tr.propagate(v)
-	}
-}
-
-func (tr *tracker) seedCarrier(v ssa.Value) {
-	if tr.c.isCarrier(v.Type()) {
-		tr.taint(v, &source{pos: v.Pos(), label: carrierLabel(v.Type())})
 	}
 }
 
@@ -225,12 +214,19 @@ func (tr *tracker) propagate(v ssa.Value) {
 	for _, instr := range *refs {
 		switch r := instr.(type) {
 		case *ssa.Phi, *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.ChangeType, *ssa.Range,
-			*ssa.Extract, *ssa.Slice, *ssa.TypeAssert, *ssa.Index, *ssa.Field,
-			*ssa.FieldAddr, *ssa.IndexAddr, *ssa.Next:
+			*ssa.Extract, *ssa.Slice, *ssa.TypeAssert, *ssa.Index, *ssa.IndexAddr, *ssa.Next:
 			// The instruction's value aliases v: its only other operands
 			// (slice bounds, array indices) are integers, which taint never
 			// reaches.
 			tr.taintResult(instr, src)
+		case *ssa.Field:
+			if tr.selectsRequest(v, r.Type()) {
+				tr.taint(r, src)
+			}
+		case *ssa.FieldAddr:
+			if elem, ok := r.Type().Underlying().(*types.Pointer); ok && tr.selectsRequest(v, elem.Elem()) {
+				tr.taint(r, src)
+			}
 		case *ssa.Lookup:
 			if r.X == v {
 				// A tainted map yields tainted values; a tainted key does
@@ -252,7 +248,7 @@ func (tr *tracker) propagate(v ssa.Value) {
 			tr.taintClosure(r, v, src)
 		case *ssa.Store:
 			if r.Val == v {
-				tr.taintCells(r.Addr, src)
+				tr.taintCells(r.Addr, r, src)
 			}
 		case *ssa.MapUpdate:
 			if r.Key == v || r.Value == v {
@@ -263,11 +259,18 @@ func (tr *tracker) propagate(v ssa.Value) {
 				tr.taintContainer(r.Chan, src)
 			}
 		case *ssa.Call:
-			tr.taintBuiltin(r, v, src)
-			tr.taintFasthttpDerived(r, v)
+			tr.taintCall(r, v, src)
 		default:
 		}
 	}
+}
+
+// selectsRequest reports whether selecting a field of type field from the
+// request-scoped value v yields request-scoped data. Every field of request
+// data is, but a context's own fields are only when they belong to the
+// request, see contract.requestField.
+func (tr *tracker) selectsRequest(v ssa.Value, field types.Type) bool {
+	return !tr.c.isCarrier(v.Type()) || tr.c.requestField(field)
 }
 
 func (tr *tracker) taintResult(instr ssa.Instruction, src *source) {
@@ -292,39 +295,163 @@ func (tr *tracker) taintClosure(mc *ssa.MakeClosure, bound ssa.Value, src *sourc
 	}
 }
 
-// taintCells records that the variables addr can refer to now hold
-// request-scoped data, and re-taints every load that reads them, in this
-// function and in closures sharing the variable.
-func (tr *tracker) taintCells(addr ssa.Value, src *source) {
-	for _, root := range tr.roots(addr) {
-		if _, ok := root.(*ssa.Global); ok {
+// taintCells records request-scoped data written through addr, and taints
+// every load that can observe the write, in this function and in closures
+// sharing the variable. store is the writing instruction, or nil for writes
+// into a container read from the variable.
+func (tr *tracker) taintCells(addr ssa.Value, store *ssa.Store, src *source) {
+	for _, loc := range tr.locations(addr) {
+		if _, ok := loc.root.(*ssa.Global); ok {
 			continue // reported as a leak, not tracked as a cell
 		}
-		if _, ok := tr.cell[root]; ok {
+		w := cellWrite{src: src, path: loc.path}
+		if alloc, ok := loc.root.(*ssa.Alloc); ok && store != nil && store.Addr == alloc {
+			w.store = store
+		}
+		key := cellKey{root: loc.root, store: w.store, path: w.path}
+		if tr.cellSeen[key] {
 			continue
 		}
-		tr.cell[root] = src
+		tr.cellSeen[key] = true
+		tr.cells[loc.root] = append(tr.cells[loc.root], w)
 		for _, load := range tr.loads {
-			for _, lr := range tr.roots(load.X) {
-				if lr == root {
-					tr.taint(load, src)
-				}
+			if tr.observes(load, loc.root, w) {
+				tr.taint(load, src)
 			}
 		}
-		if refs := root.Referrers(); refs != nil {
-			for _, instr := range *refs {
-				switch r := instr.(type) {
-				case *ssa.MakeClosure:
-					tr.taintClosure(r, root, src)
-				case *ssa.Slice:
-					// A slice over the tainted cell carries its contents:
-					// this is how variadic arguments are packed.
+		refs := loc.root.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, instr := range *refs {
+			switch r := instr.(type) {
+			case *ssa.MakeClosure:
+				if visible(w, r, loc.root) {
 					tr.taint(r, src)
-				default:
 				}
+			case *ssa.Slice:
+				// A slice over the tainted cell carries its contents:
+				// this is how variadic arguments are packed.
+				tr.taint(r, src)
+			default:
 			}
 		}
 	}
+}
+
+func (tr *tracker) observes(load *ssa.UnOp, root ssa.Value, w cellWrite) bool {
+	locs, ok := tr.loadLocs[load]
+	if !ok {
+		locs = tr.locations(load.X)
+		tr.loadLocs[load] = locs
+	}
+	for _, loc := range locs {
+		if loc.root == root && overlaps(loc.path, w.path) && visible(w, load, root) {
+			return true
+		}
+	}
+	return false
+}
+
+// visible reports whether instr, which reads root or captures it, can
+// observe the write w. A whole-variable write is visible in its own function
+// while no other write to the variable intervenes; a closure over the
+// variable sees every write that reaches its creation or happens after it,
+// since the closure may run at any later point.
+func visible(w cellWrite, instr ssa.Instruction, root ssa.Value) bool {
+	if w.store == nil {
+		return true
+	}
+	if instr.Parent() == w.store.Parent() {
+		if _, ok := instr.(*ssa.MakeClosure); ok && reachable(instr, w.store) {
+			return true
+		}
+		return reaches(w.store, instr)
+	}
+	refs := root.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, ref := range *refs {
+		if mc, ok := ref.(*ssa.MakeClosure); ok && (reaches(w.store, mc) || reachable(mc, w.store)) {
+			return true
+		}
+	}
+	return false
+}
+
+// reaches reports whether the value s stores can still be in the variable
+// when instr executes: some path leads from s to instr without another store
+// to the variable.
+func reaches(s *ssa.Store, instr ssa.Instruction) bool {
+	overwrites := func(i ssa.Instruction) bool {
+		other, ok := i.(*ssa.Store)
+		return ok && other.Addr == s.Addr
+	}
+	b := s.Block()
+	for _, i := range b.Instrs[index(s)+1:] {
+		if i == instr {
+			return true
+		}
+		if overwrites(i) {
+			return false
+		}
+	}
+	seen := make(map[*ssa.BasicBlock]bool)
+	stack := append([]*ssa.BasicBlock(nil), b.Succs...)
+	for len(stack) > 0 {
+		blk := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[blk] {
+			continue
+		}
+		seen[blk] = true
+		killed := false
+		for _, i := range blk.Instrs {
+			if i == instr {
+				return true
+			}
+			if overwrites(i) {
+				killed = true
+				break
+			}
+		}
+		if !killed {
+			stack = append(stack, blk.Succs...)
+		}
+	}
+	return false
+}
+
+// reachable reports whether to can execute after from in the same function.
+func reachable(from, to ssa.Instruction) bool {
+	b := from.Block()
+	if b == to.Block() && index(from) < index(to) {
+		return true
+	}
+	seen := make(map[*ssa.BasicBlock]bool)
+	stack := append([]*ssa.BasicBlock(nil), b.Succs...)
+	for len(stack) > 0 {
+		blk := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if blk == to.Block() {
+			return true
+		}
+		if !seen[blk] {
+			seen[blk] = true
+			stack = append(stack, blk.Succs...)
+		}
+	}
+	return false
+}
+
+func index(instr ssa.Instruction) int {
+	for i, other := range instr.Block().Instrs {
+		if other == instr {
+			return i
+		}
+	}
+	return -1
 }
 
 // taintContainer marks a map, slice or channel as holding request-scoped
@@ -333,8 +460,35 @@ func (tr *tracker) taintCells(addr ssa.Value, src *source) {
 func (tr *tracker) taintContainer(v ssa.Value, src *source) {
 	tr.taint(v, src)
 	if load, ok := v.(*ssa.UnOp); ok && load.Op == token.MUL {
-		tr.taintCells(load.X, src)
+		tr.taintCells(load.X, nil, src)
 	}
+}
+
+// taintCall follows request-scoped data through a call: accessors invoked on
+// a request-scoped context or fasthttp object return request memory,
+// functions that reslice their first argument return a view of it, a call
+// handing back a context type for a request-scoped value — c.Req(),
+// app.AcquireCtx(fctx) — keeps it request-scoped, and append and copy move
+// references between slices.
+func (tr *tracker) taintCall(call *ssa.Call, v ssa.Value, src *source) {
+	common := call.Common()
+	if recv, label, ok := tr.c.requestScopedCall(common); ok && recv == v {
+		tr.taint(call, &source{pos: call.Pos(), label: label, derived: true})
+		return
+	}
+	if recv, label, ok := fasthttpDerived(common); ok && recv == v {
+		tr.taint(call, &source{pos: call.Pos(), label: label, derived: true})
+		return
+	}
+	if substringCall(common) && common.Args[0] == v {
+		tr.taint(call, src)
+		return
+	}
+	if tr.c.isCarrier(call.Type()) {
+		tr.taint(call, &source{pos: call.Pos(), label: carrierLabel(call.Type())})
+		return
+	}
+	tr.taintBuiltin(call, v, src)
 }
 
 // taintBuiltin handles append and copy. append may alias its first argument,
@@ -359,17 +513,6 @@ func (tr *tracker) taintBuiltin(call *ssa.Call, v ssa.Value, src *source) {
 	}
 }
 
-// taintFasthttpDerived taints the result of a pooled-fasthttp method once
-// its receiver is known to be request-scoped: fasthttp results alias the
-// receiver's buffers, so provenance carries over with a fresh source at the
-// call site.
-func (tr *tracker) taintFasthttpDerived(call *ssa.Call, v ssa.Value) {
-	recv, label, ok := fasthttpDerived(call.Common())
-	if ok && recv == v {
-		tr.taint(call, &source{pos: call.Pos(), label: label, derived: true})
-	}
-}
-
 func refElements(t types.Type) bool {
 	slice, ok := t.Underlying().(*types.Slice)
 	return ok && aliasable(slice.Elem())
@@ -387,13 +530,19 @@ func (tr *tracker) taintOf(v ssa.Value) *source {
 	return tr.val[v]
 }
 
-// bindingSource resolves taint for a closure binding, which is either a
-// value or the address of a captured variable.
-func (tr *tracker) bindingSource(b ssa.Value) *source {
+// bindingSource resolves taint for a binding of the closure mc, which is
+// either a value or the address of a captured variable.
+func (tr *tracker) bindingSource(mc *ssa.MakeClosure, b ssa.Value) *source {
 	if src := tr.val[b]; src != nil {
 		return src
 	}
-	return tr.cell[tr.canonical(b)]
+	root := tr.canonical(b)
+	for _, w := range tr.cells[root] {
+		if visible(w, mc, root) {
+			return w.src
+		}
+	}
+	return nil
 }
 
 // --- escape pass ------------------------------------------------------------
@@ -500,11 +649,11 @@ func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 // addrWitness explains why writing through addr outlives the handler, or
 // returns nil when it does not provably do so.
 func (tr *tracker) addrWitness(addr ssa.Value) *witness {
-	for _, root := range tr.roots(addr) {
-		if g, ok := root.(*ssa.Global); ok {
+	for _, loc := range tr.locations(addr) {
+		if g, ok := loc.root.(*ssa.Global); ok {
 			return &witness{kind: escapeGlobal, name: globalName(g, tr.c.pass.Pkg)}
 		}
-		if w, ok := tr.escapedRoots[root]; ok {
+		if w, ok := tr.escapedRoots[loc.root]; ok {
 			return w
 		}
 	}
@@ -526,41 +675,48 @@ func (tr *tracker) containerWitness(v ssa.Value) *witness {
 	return nil
 }
 
-// roots resolves the storage locations an address may refer to: the walk
+// locations resolves the storage locations an address may refer to: the walk
 // steps through field and index selection, slicing and pointer loads, and
 // follows every edge of a phi, since a leak on one path is still a leak.
-func (tr *tracker) roots(addr ssa.Value) []ssa.Value {
-	var out []ssa.Value
-	seen := make(map[ssa.Value]bool)
-	var walk func(v ssa.Value)
-	walk = func(v ssa.Value) {
-		if seen[v] {
+func (tr *tracker) locations(addr ssa.Value) []location {
+	var out []location
+	seen := make(map[location]bool)
+	var walk func(v ssa.Value, path string)
+	walk = func(v ssa.Value, path string) {
+		if seen[location{v, path}] {
 			return
 		}
-		seen[v] = true
+		seen[location{v, path}] = true
 		switch x := v.(type) {
 		case *ssa.FieldAddr:
-			walk(x.X)
+			walk(x.X, joinPath(strconv.Itoa(x.Field)+"/", path))
 		case *ssa.IndexAddr:
-			walk(x.X)
+			walk(x.X, joinPath("[]/", path))
 		case *ssa.Slice:
-			walk(x.X)
+			walk(x.X, path)
 		case *ssa.UnOp:
 			if x.Op == token.MUL {
-				walk(x.X)
+				walk(x.X, anyPath)
 				return
 			}
-			out = append(out, tr.canonical(v))
+			out = append(out, location{tr.canonical(v), path})
 		case *ssa.Phi:
 			for _, edge := range x.Edges {
-				walk(edge)
+				walk(edge, path)
 			}
 		default:
-			out = append(out, tr.canonical(v))
+			out = append(out, location{tr.canonical(v), path})
 		}
 	}
-	walk(addr)
+	walk(addr, "")
 	return out
+}
+
+func joinPath(step, rest string) string {
+	if rest == anyPath {
+		return anyPath
+	}
+	return step + rest
 }
 
 // canonical maps a free variable to the variable it captures, so a cell

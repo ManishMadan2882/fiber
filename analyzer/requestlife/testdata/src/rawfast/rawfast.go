@@ -3,6 +3,9 @@
 package rawfast
 
 import (
+	"net"
+	"time"
+
 	"github.com/valyala/fasthttp"
 )
 
@@ -30,4 +33,20 @@ func clientOwned() {
 	req := &fasthttp.Request{}
 	go func() { _ = req.Body() }()
 	lastBody = req.Body()
+}
+
+var (
+	lastAny  any
+	lastAddr net.Addr
+	lastSeen time.Time
+)
+
+// detached reads values that do not live in the request buffers: what the
+// application stored, connection state, timestamps, and copies.
+func detached(ctx *fasthttp.RequestCtx) {
+	lastAny = ctx.UserValue("user")
+	lastAddr = ctx.RemoteAddr()
+	lastSeen = ctx.Time()
+	lastBody, _ = ctx.Request.BodyGunzip()
+	lastBody = ctx.Request.Header.AppendBytes(nil)
 }

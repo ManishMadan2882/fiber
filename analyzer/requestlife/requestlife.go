@@ -13,7 +13,7 @@ import (
 var Analyzer = &analysis.Analyzer{
 	Name:     "requestlife",
 	Doc:      doc,
-	URL:      "https://docs.gofiber.io/intro#zero-allocation",
+	URL:      "https://docs.gofiber.io/#zero-allocation",
 	Requires: []*analysis.Analyzer{buildssa.Analyzer},
 	Run:      run,
 }
@@ -42,59 +42,72 @@ func run(pass *analysis.Pass) (any, error) {
 	if c == nil {
 		return nil, nil //nolint:nilnil // an analyzer without a ResultType returns nil, nil; the package cannot see fiber or fasthttp
 	}
-	var roots []*ssa.Function
-	trees := make(map[*ssa.Function]*tracker)
+	var trees []*tracker
 	for _, fn := range ssaInput.SrcFuncs {
 		if fn.Parent() != nil {
 			continue // anonymous functions are analyzed with their parent
 		}
-		roots = append(roots, fn)
-		trees[fn] = newTracker(c, fn)
+		trees = append(trees, newTracker(c, fn))
 	}
-	released := releasedTrees(trees)
-	for _, fn := range roots {
-		if released[fn] {
-			continue
+	released := releasedFuncs(trees)
+	for _, tr := range trees {
+		if released[tr.funcs[0]] {
+			continue // so are all its closures
 		}
-		tr := trees[fn]
 		tr.seedEscapes()
 		tr.seedTaint()
-		report(tr)
+		report(tr, released)
 	}
 	return nil, nil //nolint:nilnil // an analyzer without a ResultType returns nil, nil
 }
 
-// releasedTrees finds the functions that opt out of the pooling contract by
-// calling Abandon or ScheduleReclaim — directly, or through another function
-// of the package, the way the timeout middleware launches its handler
-// goroutine in one function and arms the reclaim in another. Those functions
-// manage the request lifetime themselves and are not reported on.
-func releasedTrees(trees map[*ssa.Function]*tracker) map[*ssa.Function]bool {
+// releasedFuncs finds the functions that opt out of the pooling contract:
+// those calling Abandon or ScheduleReclaim, those calling such a function of
+// the package — the timeout middleware launches its handler goroutine in the
+// handler closure and arms the reclaim in a helper that closure calls — and
+// the closures nested in either. They manage the request lifetime themselves
+// and are not reported on.
+func releasedFuncs(trees []*tracker) map[*ssa.Function]bool {
 	released := make(map[*ssa.Function]bool)
-	for fn, tr := range trees {
-		if tr.optsOut() {
-			released[fn] = true
-		}
-	}
 	for changed := true; changed; {
 		changed = false
-		for fn, tr := range trees {
-			if released[fn] || !tr.callsAny(released) {
-				continue
+		for _, tr := range trees {
+			for _, fn := range tr.funcs {
+				if released[fn] || !released[fn.Parent()] && !callsRelease(fn, released) {
+					continue
+				}
+				released[fn] = true
+				changed = true
 			}
-			released[fn] = true
-			changed = true
 		}
 	}
 	return released
 }
 
+func callsRelease(fn *ssa.Function, released map[*ssa.Function]bool) bool {
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			call, ok := instr.(ssa.CallInstruction)
+			if !ok {
+				continue
+			}
+			if releaseCall(call.Common()) || released[call.Common().StaticCallee()] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // report scans for the instructions that move request-scoped data into a
 // location that outlives the handler and emits one diagnostic per proven
 // leak, with the position of the leak and the source of the data.
-func report(tr *tracker) {
+func report(tr *tracker, released map[*ssa.Function]bool) {
 	r := reporter{tr: tr, seen: make(map[reportKey]bool)}
 	for _, instr := range tr.instrs {
+		if released[instr.Parent()] {
+			continue
+		}
 		switch i := instr.(type) {
 		case *ssa.Store:
 			r.store(i.Pos(), tr.taintOf(i.Val), tr.addrWitness(i.Addr))
@@ -156,7 +169,7 @@ func (r *reporter) goroutine(g *ssa.Go) {
 	}
 	if mc, ok := call.Value.(*ssa.MakeClosure); ok {
 		for _, binding := range mc.Bindings {
-			if src := r.tr.bindingSource(binding); src != nil {
+			if src := r.tr.bindingSource(mc, binding); src != nil {
 				r.emit(g.Pos(), src, "captured by a goroutine")
 			}
 		}
@@ -194,7 +207,7 @@ func (r *reporter) callbackSource(v ssa.Value) *source {
 	}
 	if mc, ok := v.(*ssa.MakeClosure); ok {
 		for _, binding := range mc.Bindings {
-			if src := r.tr.bindingSource(binding); src != nil {
+			if src := r.tr.bindingSource(mc, binding); src != nil {
 				return src
 			}
 		}

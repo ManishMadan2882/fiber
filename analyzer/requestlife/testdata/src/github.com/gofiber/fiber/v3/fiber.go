@@ -75,3 +75,19 @@ func (s *State) Get(key string) (any, bool) {
 	v, ok := s.dependencies[key]
 	return v, ok
 }
+
+type GenericType interface {
+	~string | ~[]byte | ~int
+}
+
+func Query[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	var v V
+	return v
+}
+
+func DomainParam(c Ctx, key string, defaultValue ...string) string { return "" }
+
+func Locals[V any](c Ctx, key any, value ...V) V {
+	var v V
+	return v
+}

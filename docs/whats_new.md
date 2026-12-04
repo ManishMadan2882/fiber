@@ -1506,7 +1506,7 @@ go install github.com/gofiber/fiber/v3/cmd/fiberlint@latest
 go vet -vettool=$(which fiberlint) ./...
 ```
 
-Only statically proven escape paths are reported, so a clean run stays clean as your code grows; see [Zero Allocation](./intro.md#zero-allocation) for the contract it enforces.
+The analyzer favors precision over recall: it reports a path only when it can follow the value from the context to the sink, and copying the value — `strings.Clone`, `utils.CopyString`, or the `Immutable` setting — ends the tracking. See [Zero Allocation](./intro.md#zero-allocation) for the contract it enforces.
 
 ## 🛠️ Utils {#utils}
 

@@ -8,6 +8,7 @@ package fasthttp
 import (
 	"bufio"
 	"net"
+	"time"
 )
 
 type HijackHandler func(c net.Conn)
@@ -21,11 +22,19 @@ type RequestCtx struct {
 
 func (ctx *RequestCtx) UserAgent() []byte { return nil }
 
+func (ctx *RequestCtx) UserValue(key any) any { return nil }
+
+func (ctx *RequestCtx) RemoteAddr() net.Addr { return nil }
+
+func (ctx *RequestCtx) Time() time.Time { return time.Time{} }
+
 type Request struct {
 	Header RequestHeader
 }
 
 func (req *Request) Body() []byte { return nil }
+
+func (req *Request) BodyGunzip() ([]byte, error) { return nil, nil }
 
 func (req *Request) URI() *URI { return nil }
 
@@ -40,6 +49,8 @@ func (resp *Response) Body() []byte { return nil }
 type RequestHeader struct{}
 
 func (h *RequestHeader) Peek(key string) []byte { return nil }
+
+func (h *RequestHeader) AppendBytes(dst []byte) []byte { return dst }
 
 type ResponseHeader struct{}
 

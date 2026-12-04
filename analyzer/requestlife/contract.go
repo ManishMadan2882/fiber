@@ -2,14 +2,17 @@ package requestlife
 
 import (
 	"go/types"
+	"strings"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 )
 
 const (
-	fiberPath    = "github.com/gofiber/fiber/v3"
-	fasthttpPath = "github.com/valyala/fasthttp"
+	fiberPath        = "github.com/gofiber/fiber/v3"
+	fasthttpPath     = "github.com/valyala/fasthttp"
+	utilsPath        = "github.com/gofiber/utils/v2"
+	utilsStringsPath = "github.com/gofiber/utils/v2/strings"
 
 	// requestCtxName is the one fasthttp type that is request-scoped by
 	// type alone; the other pooled types are tracked by provenance.
@@ -20,8 +23,10 @@ const (
 // whose results alias memory the framework reclaims when the handler returns:
 // everything that reaches the caller through app.toString, app.GetString or
 // app.GetBytes without a copy, which is also the set the Immutable setting
-// detaches. Methods that return another request-scoped carrier (Req, Res,
-// URI, Request, ...) need no entry: their results are recognized by type.
+// detaches. Request, Response, RequestCtx and URI hand out the underlying
+// fasthttp objects, whose own methods return views into the same buffers.
+// Accessors returning another fiber carrier (Req, Res) need no entry: a
+// carrier obtained from a request-scoped value is request-scoped by type.
 //
 // Test_RequestScopedMethods_MatchFiberAPI walks the real interfaces and fails
 // when a data-returning method is neither here nor in retainSafeMethods, so
@@ -112,6 +117,24 @@ var retainSafeMethods = map[string]bool{
 	"Value":                    true,
 }
 
+// requestScopedFuncs are the fiber package functions that take the Ctx as
+// their first argument and return request memory. The generic accessors
+// return the string they read unchanged when V is string or []byte, and
+// DomainParam returns labels of the request host.
+var requestScopedFuncs = map[string]bool{
+	"DomainParam":  true,
+	"GetReqHeader": true,
+	"Params":       true,
+	"Query":        true,
+}
+
+// retainSafeFuncs are the fiber package functions taking the Ctx that return
+// data a caller may keep: Locals returns what the caller stored. Like
+// retainSafeMethods, the table exists for the API ratchet test.
+var retainSafeFuncs = map[string]bool{
+	"Locals": true,
+}
+
 // fasthttpCarriers are the fasthttp types that are request-scoped wherever
 // they appear. Only RequestCtx qualifies: it exists solely as the server's
 // per-request context. The other pooled fasthttp types (Request, Response,
@@ -138,11 +161,69 @@ var fasthttpPooled = map[string]bool{
 	"URI":            true,
 }
 
+// fasthttpDetached are the methods of the pooled fasthttp types whose results
+// do not point into the receiver's buffers: connection-owned state, values
+// the caller stored, and freshly decompressed bodies. String allocates, and
+// the Append methods copy into the caller's slice.
+var fasthttpDetached = map[string]bool{
+	"BodyGunzip":            true,
+	"BodyGunzipWithLimit":   true,
+	"BodyInflate":           true,
+	"BodyInflateWithLimit":  true,
+	"BodyUnbrotli":          true,
+	"BodyUnbrotliWithLimit": true,
+	"BodyUnzstd":            true,
+	"BodyUnzstdWithLimit":   true,
+	"Conn":                  true,
+	"Done":                  true,
+	"LocalAddr":             true,
+	"LocalIP":               true,
+	"Logger":                true,
+	"RemoteAddr":            true,
+	"RemoteIP":              true,
+	"String":                true, //nolint:usestdlibvars // the String method name, not go/constant.Kind
+	"TLSConnectionState":    true,
+	"UserValue":             true,
+	"UserValueBytes":        true,
+	"Value":                 true,
+}
+
+// substringFuncs return a view into their first argument instead of a copy:
+// trimming, cutting and splitting reslice it, the case conversions return it
+// unchanged when there is nothing to convert, and the unsafe conversions
+// reinterpret it in place. Their results stay request-scoped.
+var substringFuncs = map[string]map[string]bool{
+	"bytes":          nameSet(reslicers),
+	"strings":        nameSet(reslicers, caseConverters, []string{"Replace", "ReplaceAll"}),
+	utilsPath:        nameSet(caseConverters, []string{"CutByte", "SplitHostPort", "Trim", "TrimLeft", "TrimRight", "TrimSpace", "UnsafeBytes", "UnsafeString"}),
+	utilsStringsPath: nameSet(caseConverters, []string{"UnsafeToLower", "UnsafeToUpper"}),
+}
+
+// reslicers are the trimming, cutting and splitting functions the strings
+// and bytes packages share.
+var reslicers = []string{
+	"Cut", "CutPrefix", "CutSuffix", "Fields", "FieldsFunc", "Split", "SplitAfter", "SplitAfterN", "SplitN",
+	"Trim", "TrimFunc", "TrimLeft", "TrimLeftFunc", "TrimPrefix", "TrimRight", "TrimRightFunc", "TrimSpace", "TrimSuffix",
+}
+
+var caseConverters = []string{"ToLower", "ToUpper"}
+
+func nameSet(lists ...[]string) map[string]bool {
+	set := make(map[string]bool)
+	for _, list := range lists {
+		for _, name := range list {
+			set[name] = true
+		}
+	}
+	return set
+}
+
 // releaseMethods opt a context out of the pooling contract: Abandon keeps the
 // context from being returned to the pool and ScheduleReclaim arranges the
 // eventual release itself. A function that calls either has taken manual
 // control of the request lifetime — the timeout and SSE middlewares are the
-// canonical users — so nothing in it is reported.
+// canonical users — so nothing in it, or in the closures it contains, is
+// reported.
 var releaseMethods = map[string]bool{
 	"Abandon":         true,
 	"ScheduleReclaim": true,
@@ -261,33 +342,41 @@ func pointee(t types.Type) *types.Named {
 	return named
 }
 
-// requestScopedCall reports whether call returns request-scoped data
-// regardless of its receiver's provenance, and if so describes the method
-// for the diagnostic. Fiber methods match by name against the documented
+// requestScopedCall reports whether call returns request memory when its
+// receiver is request-scoped, returning the receiver value and a label for
+// the diagnostic. Fiber methods match by name against the documented
 // contract, but only on receivers that satisfy the fiber interfaces, so an
 // unrelated method that shares a name stays out. A custom context overriding
 // a method with its own implementation moves the method out of the fiber
 // package and is deliberately not matched: the override owns its lifetime
-// contract.
-func (c *contract) requestScopedCall(call *ssa.CallCommon) (string, bool) {
+// contract. The package-level accessors take the context as their first
+// argument, which plays the receiver's part.
+func (c *contract) requestScopedCall(call *ssa.CallCommon) (ssa.Value, string, bool) {
 	callee := calledMethod(call)
 	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fiberPath {
-		return "", false
+		return nil, "", false
 	}
 	recv := receiverType(call, callee)
-	if recv == nil || !requestScopedMethods[callee.Name()] || !c.implementsAny(recv) {
-		return "", false
+	if recv == nil {
+		if !requestScopedFuncs[callee.Name()] || len(call.Args) == 0 {
+			return nil, "", false
+		}
+		return call.Args[0], callee.Pkg().Name() + "." + callee.Name(), true
 	}
-	return methodLabel(recv, callee.Name()), true
+	if !requestScopedMethods[callee.Name()] || !c.implementsAny(recv) {
+		return nil, "", false
+	}
+	return receiverValue(call), methodLabel(recv, callee.Name()), true
 }
 
 // fasthttpDerived reports whether call is a pooled-fasthttp method whose
 // result aliases the receiver's buffers, with the receiver value and a label
 // for the diagnostic. The result is request-scoped only when the receiver
-// is, which the taint pass decides; String methods allocate and are exempt.
+// is, which the taint pass decides.
 func fasthttpDerived(call *ssa.CallCommon) (ssa.Value, string, bool) {
 	callee := calledMethod(call)
-	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fasthttpPath || callee.Name() == "String" { //nolint:usestdlibvars // the String method name, not go/constant.Kind
+	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fasthttpPath ||
+		fasthttpDetached[callee.Name()] || strings.HasPrefix(callee.Name(), "Append") {
 		return nil, "", false
 	}
 	recv := receiverType(call, callee)
@@ -296,6 +385,32 @@ func fasthttpDerived(call *ssa.CallCommon) (ssa.Value, string, bool) {
 		return nil, "", false
 	}
 	return receiverValue(call), methodLabel(recv, callee.Name()), true
+}
+
+// substringCall reports whether call returns a view into its first argument,
+// see substringFuncs.
+func substringCall(call *ssa.CallCommon) bool {
+	callee := calledMethod(call)
+	if callee == nil || callee.Pkg() == nil || callee.Signature().Recv() != nil {
+		return false
+	}
+	return substringFuncs[callee.Pkg().Path()][callee.Name()]
+}
+
+// requestField reports whether a field of type t, selected from a context,
+// is part of the request: another context, such as the DefaultCtx embedded
+// in a custom context, or one of the pooled fasthttp objects. Any other field
+// of a custom context is the application's own state.
+func (c *contract) requestField(t types.Type) bool {
+	if c.isCarrier(t) || c.implementsAny(types.NewPointer(t)) {
+		return true
+	}
+	named, ok := t.(*types.Named)
+	if !ok {
+		named = pointee(t)
+	}
+	return named != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == fasthttpPath &&
+		fasthttpPooled[named.Obj().Name()]
 }
 
 // receiverValue returns the ssa value the method is called on.
@@ -393,6 +508,9 @@ func calledMethod(call *ssa.CallCommon) *types.Func {
 	if callee == nil {
 		return nil
 	}
+	if origin := callee.Origin(); origin != nil {
+		callee = origin
+	}
 	fn, ok := callee.Object().(*types.Func)
 	if !ok {
 		return nil
@@ -428,6 +546,9 @@ func aliasableResults(fn *types.Func) bool {
 // a bool or an int copied out of request data carries nothing that goes
 // stale.
 func aliasable(t types.Type) bool {
+	if isTime(t) {
+		return false // its only pointer is the *time.Location, which is never request memory
+	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
 		return u.Info()&types.IsString != 0
@@ -452,6 +573,11 @@ func aliasable(t types.Type) bool {
 	default:
 		return false
 	}
+}
+
+func isTime(t types.Type) bool {
+	named, ok := t.(*types.Named)
+	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "time" && named.Obj().Name() == "Time"
 }
 
 // methodLabel renders a method for diagnostics, such as "(fiber.Ctx).Body".
