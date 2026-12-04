@@ -25,9 +25,10 @@ func (s *source) subject() string {
 }
 
 // witness explains why a location outlives the handler. name is set for the
-// global kind, label for the callback kind. indirect means the location is
-// reached through at least one escaped container rather than being the
-// package-level variable itself.
+// global and captured kinds, label for the callback kind and, for the
+// captured kind, the enclosing function. indirect means the location is
+// reached through at least one escaped container or pointer rather than
+// being the variable itself.
 type witness struct {
 	name     string
 	label    string
@@ -42,14 +43,28 @@ const (
 	escapeGoroutine
 	escapeState
 	escapeCallback
+	escapeCaptured
 )
+
+// variable renders a witness that names a variable, or "" for the kinds
+// that do not.
+func (w *witness) variable() string {
+	switch w.kind {
+	case escapeGlobal:
+		return "package-level variable " + w.name
+	case escapeCaptured:
+		return "variable " + w.name + " captured from " + w.label
+	default:
+		return ""
+	}
+}
 
 // reach renders the witness as a clause describing memory the sink location
 // is part of, for leaks that go through an escaped container.
 func (w *witness) reach() string {
 	switch w.kind {
-	case escapeGlobal:
-		return "memory reachable from package-level variable " + w.name
+	case escapeGlobal, escapeCaptured:
+		return "memory reachable from " + w.variable()
 	case escapeGoroutine:
 		return "memory captured by a goroutine"
 	case escapeState:
@@ -103,13 +118,18 @@ type tracker struct {
 
 	funcs  []*ssa.Function
 	instrs []ssa.Instruction
-	loads  []*ssa.UnOp
+	pos    map[ssa.Instruction]int // index of each instruction in its block
 
 	val      map[ssa.Value]*source     // request-scoped values
 	cells    map[ssa.Value][]cellWrite // request-scoped data written into address-taken variables and containers
 	cellSeen map[cellKey]bool
-	loadLocs map[*ssa.UnOp][]location
 	link     map[ssa.Value]ssa.Value // free variable -> captured variable in the parent
+
+	locs      map[ssa.Value][]location
+	loadsAt   map[ssa.Value][]loadAt                        // loads by the root they read
+	kills     map[ssa.Value]map[*ssa.BasicBlock][]overwrite // definite writes by root, per block
+	live      map[cellKey]map[*ssa.BasicBlock]bool          // blocks a write is live into
+	successor map[*ssa.BasicBlock]map[*ssa.BasicBlock]bool  // blocks reachable from a block
 
 	escapedRoots map[ssa.Value]*witness // variables and containers that outlive the handler
 	escapedVals  map[ssa.Value]*witness // escaped values with no creating instruction in view
@@ -125,32 +145,50 @@ func newTracker(c *contract, fn *ssa.Function) *tracker {
 		val:          make(map[ssa.Value]*source),
 		cells:        make(map[ssa.Value][]cellWrite),
 		cellSeen:     make(map[cellKey]bool),
-		loadLocs:     make(map[*ssa.UnOp][]location),
+		pos:          make(map[ssa.Instruction]int),
 		link:         make(map[ssa.Value]ssa.Value),
+		locs:         make(map[ssa.Value][]location),
+		loadsAt:      make(map[ssa.Value][]loadAt),
+		kills:        make(map[ssa.Value]map[*ssa.BasicBlock][]overwrite),
+		live:         make(map[cellKey]map[*ssa.BasicBlock]bool),
+		successor:    make(map[*ssa.BasicBlock]map[*ssa.BasicBlock]bool),
 		escapedRoots: make(map[ssa.Value]*witness),
 		escapedVals:  make(map[ssa.Value]*witness),
 	}
 	tr.collect(fn)
+	for _, instr := range tr.instrs {
+		if load, ok := instr.(*ssa.UnOp); ok && load.Op == token.MUL {
+			for _, loc := range tr.locations(load.X) {
+				tr.loadsAt[loc.root] = append(tr.loadsAt[loc.root], loadAt{load: load, path: loc.path})
+			}
+		}
+	}
 	return tr
+}
+
+type loadAt struct {
+	load *ssa.UnOp
+	path string
+}
+
+// overwrite is a store that replaces everything at path in its root.
+type overwrite struct {
+	path string
+	pos  int
 }
 
 func (tr *tracker) collect(fn *ssa.Function) {
 	tr.funcs = append(tr.funcs, fn)
 	for _, b := range fn.Blocks {
-		for _, instr := range b.Instrs {
+		for i, instr := range b.Instrs {
 			tr.instrs = append(tr.instrs, instr)
-			switch v := instr.(type) {
-			case *ssa.UnOp:
-				if v.Op == token.MUL {
-					tr.loads = append(tr.loads, v)
-				}
-			case *ssa.MakeClosure:
-				if closure, ok := v.Fn.(*ssa.Function); ok {
-					for i, binding := range v.Bindings {
+			tr.pos[instr] = i
+			if mc, ok := instr.(*ssa.MakeClosure); ok {
+				if closure, ok := mc.Fn.(*ssa.Function); ok {
+					for i, binding := range mc.Bindings {
 						tr.link[closure.FreeVars[i]] = binding
 					}
 				}
-			default:
 			}
 		}
 	}
@@ -214,7 +252,8 @@ func (tr *tracker) propagate(v ssa.Value) {
 	for _, instr := range *refs {
 		switch r := instr.(type) {
 		case *ssa.Phi, *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.ChangeType, *ssa.Range,
-			*ssa.Extract, *ssa.Slice, *ssa.TypeAssert, *ssa.Index, *ssa.IndexAddr, *ssa.Next:
+			*ssa.Extract, *ssa.Slice, *ssa.SliceToArrayPointer, *ssa.TypeAssert, *ssa.Index,
+			*ssa.IndexAddr, *ssa.Next:
 			// The instruction's value aliases v: its only other operands
 			// (slice bounds, array indices) are integers, which taint never
 			// reaches.
@@ -238,10 +277,6 @@ func (tr *tracker) propagate(v ssa.Value) {
 				// Loading through a pointer into request-scoped data, such
 				// as a field of *multipart.Form, or receiving from a channel
 				// that carries request-scoped values.
-				tr.taint(r, src)
-			}
-		case *ssa.Convert:
-			if aliasPreservingConvert(r) {
 				tr.taint(r, src)
 			}
 		case *ssa.MakeClosure:
@@ -300,12 +335,13 @@ func (tr *tracker) taintClosure(mc *ssa.MakeClosure, bound ssa.Value, src *sourc
 // sharing the variable. store is the writing instruction, or nil for writes
 // into a container read from the variable.
 func (tr *tracker) taintCells(addr ssa.Value, store *ssa.Store, src *source) {
-	for _, loc := range tr.locations(addr) {
+	locs := tr.locations(addr)
+	for _, loc := range locs {
 		if _, ok := loc.root.(*ssa.Global); ok {
 			continue // reported as a leak, not tracked as a cell
 		}
 		w := cellWrite{src: src, path: loc.path}
-		if alloc, ok := loc.root.(*ssa.Alloc); ok && store != nil && store.Addr == alloc {
+		if store != nil && len(locs) == 1 && definite(store, loc) {
 			w.store = store
 		}
 		key := cellKey{root: loc.root, store: w.store, path: w.path}
@@ -314,9 +350,9 @@ func (tr *tracker) taintCells(addr ssa.Value, store *ssa.Store, src *source) {
 		}
 		tr.cellSeen[key] = true
 		tr.cells[loc.root] = append(tr.cells[loc.root], w)
-		for _, load := range tr.loads {
-			if tr.observes(load, loc.root, w) {
-				tr.taint(load, src)
+		for _, at := range tr.loadsAt[loc.root] {
+			if overlaps(at.path, w.path) && tr.visible(w, at.load, loc.root) {
+				tr.taint(at.load, src)
 			}
 		}
 		refs := loc.root.Referrers()
@@ -326,7 +362,7 @@ func (tr *tracker) taintCells(addr ssa.Value, store *ssa.Store, src *source) {
 		for _, instr := range *refs {
 			switch r := instr.(type) {
 			case *ssa.MakeClosure:
-				if visible(w, r, loc.root) {
+				if tr.visible(w, r, loc.root) {
 					tr.taint(r, src)
 				}
 			case *ssa.Slice:
@@ -339,119 +375,145 @@ func (tr *tracker) taintCells(addr ssa.Value, store *ssa.Store, src *source) {
 	}
 }
 
-func (tr *tracker) observes(load *ssa.UnOp, root ssa.Value, w cellWrite) bool {
-	locs, ok := tr.loadLocs[load]
-	if !ok {
-		locs = tr.locations(load.X)
-		tr.loadLocs[load] = locs
-	}
-	for _, loc := range locs {
-		if loc.root == root && overlaps(loc.path, w.path) && visible(w, load, root) {
-			return true
-		}
-	}
-	return false
+// definite reports whether store, writing to loc, replaces everything at
+// loc: a store to a local variable or one of its fields, in the variable's
+// own function. Element writes and writes through pointers may hit any of
+// several locations, so they never replace one.
+func definite(store *ssa.Store, loc location) bool {
+	alloc, ok := loc.root.(*ssa.Alloc)
+	return ok && store.Parent() == alloc.Parent() && loc.path != anyPath && !strings.Contains(loc.path, "[]")
 }
 
 // visible reports whether instr, which reads root or captures it, can
-// observe the write w. A whole-variable write is visible in its own function
-// while no other write to the variable intervenes; a closure over the
-// variable sees every write that reaches its creation or happens after it,
-// since the closure may run at any later point.
-func visible(w cellWrite, instr ssa.Instruction, root ssa.Value) bool {
+// observe the write w. A definite write is visible in its own function while
+// no later definite write covers it; a closure over the variable sees every
+// write that reaches its creation or happens after it, since the closure may
+// run at any later point.
+func (tr *tracker) visible(w cellWrite, instr ssa.Instruction, root ssa.Value) bool {
 	if w.store == nil {
 		return true
 	}
 	if instr.Parent() == w.store.Parent() {
-		if _, ok := instr.(*ssa.MakeClosure); ok && reachable(instr, w.store) {
+		if _, ok := instr.(*ssa.MakeClosure); ok && tr.reachable(instr, w.store) {
 			return true
 		}
-		return reaches(w.store, instr)
+		return tr.reaches(w, root, instr)
 	}
 	refs := root.Referrers()
 	if refs == nil {
 		return false
 	}
 	for _, ref := range *refs {
-		if mc, ok := ref.(*ssa.MakeClosure); ok && (reaches(w.store, mc) || reachable(mc, w.store)) {
+		if mc, ok := ref.(*ssa.MakeClosure); ok && (tr.reaches(w, root, mc) || tr.reachable(mc, w.store)) {
 			return true
 		}
 	}
 	return false
 }
 
-// reaches reports whether the value s stores can still be in the variable
-// when instr executes: some path leads from s to instr without another store
-// to the variable.
-func reaches(s *ssa.Store, instr ssa.Instruction) bool {
-	overwrites := func(i ssa.Instruction) bool {
-		other, ok := i.(*ssa.Store)
-		return ok && other.Addr == s.Addr
+// reaches reports whether the data w wrote can still be in place when instr
+// executes: some path leads from the write to instr without a definite write
+// covering it.
+func (tr *tracker) reaches(w cellWrite, root ssa.Value, instr ssa.Instruction) bool {
+	b := instr.Block()
+	from := 0
+	switch {
+	case b == w.store.Block() && tr.pos[w.store] < tr.pos[instr]:
+		from = tr.pos[w.store] + 1
+	case !tr.liveBlocks(w, root)[b]:
+		return false
+	default:
 	}
-	b := s.Block()
-	for _, i := range b.Instrs[index(s)+1:] {
-		if i == instr {
-			return true
-		}
-		if overwrites(i) {
-			return false
-		}
+	return tr.firstKill(root, b, from, w.path) >= tr.pos[instr]
+}
+
+// liveBlocks returns the blocks the data w wrote may still be in place at
+// entry to.
+func (tr *tracker) liveBlocks(w cellWrite, root ssa.Value) map[*ssa.BasicBlock]bool {
+	key := cellKey{root: root, store: w.store, path: w.path}
+	if live, ok := tr.live[key]; ok {
+		return live
 	}
-	seen := make(map[*ssa.BasicBlock]bool)
+	live := make(map[*ssa.BasicBlock]bool)
+	tr.live[key] = live
+	b := w.store.Block()
+	if tr.firstKill(root, b, tr.pos[w.store]+1, w.path) < len(b.Instrs) {
+		return live
+	}
 	stack := append([]*ssa.BasicBlock(nil), b.Succs...)
 	for len(stack) > 0 {
 		blk := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		if seen[blk] {
+		if live[blk] {
 			continue
 		}
-		seen[blk] = true
-		killed := false
-		for _, i := range blk.Instrs {
-			if i == instr {
-				return true
-			}
-			if overwrites(i) {
-				killed = true
-				break
-			}
-		}
-		if !killed {
+		live[blk] = true
+		if tr.firstKill(root, blk, 0, w.path) == len(blk.Instrs) {
 			stack = append(stack, blk.Succs...)
 		}
 	}
-	return false
+	return live
+}
+
+// firstKill returns the position of the first definite write in b, at or
+// after from, that covers path in root, or len(b.Instrs) if there is none.
+func (tr *tracker) firstKill(root ssa.Value, b *ssa.BasicBlock, from int, path string) int {
+	kills, ok := tr.kills[root]
+	if !ok {
+		kills = tr.overwrites(root)
+		tr.kills[root] = kills
+	}
+	for _, k := range kills[b] {
+		if k.pos >= from && strings.HasPrefix(path, k.path) {
+			return k.pos
+		}
+	}
+	return len(b.Instrs)
+}
+
+// overwrites collects the definite writes to root, block by block in
+// instruction order.
+func (tr *tracker) overwrites(root ssa.Value) map[*ssa.BasicBlock][]overwrite {
+	out := make(map[*ssa.BasicBlock][]overwrite)
+	alloc, ok := root.(*ssa.Alloc)
+	if !ok {
+		return out
+	}
+	for _, b := range alloc.Parent().Blocks {
+		for i, instr := range b.Instrs {
+			store, ok := instr.(*ssa.Store)
+			if !ok {
+				continue
+			}
+			if locs := tr.locations(store.Addr); len(locs) == 1 && locs[0].root == root && definite(store, locs[0]) {
+				out[b] = append(out[b], overwrite{pos: i, path: locs[0].path})
+			}
+		}
+	}
+	return out
 }
 
 // reachable reports whether to can execute after from in the same function.
-func reachable(from, to ssa.Instruction) bool {
+func (tr *tracker) reachable(from, to ssa.Instruction) bool {
 	b := from.Block()
-	if b == to.Block() && index(from) < index(to) {
+	if b == to.Block() && tr.pos[from] < tr.pos[to] {
 		return true
 	}
-	seen := make(map[*ssa.BasicBlock]bool)
-	stack := append([]*ssa.BasicBlock(nil), b.Succs...)
-	for len(stack) > 0 {
-		blk := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if blk == to.Block() {
-			return true
+	succ, ok := tr.successor[b]
+	if !ok {
+		succ = make(map[*ssa.BasicBlock]bool)
+		stack := append([]*ssa.BasicBlock(nil), b.Succs...)
+		for len(stack) > 0 {
+			blk := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if !succ[blk] {
+				succ[blk] = true
+				stack = append(stack, blk.Succs...)
+			}
 		}
-		if !seen[blk] {
-			seen[blk] = true
-			stack = append(stack, blk.Succs...)
-		}
+		tr.successor[b] = succ
 	}
-	return false
-}
-
-func index(instr ssa.Instruction) int {
-	for i, other := range instr.Block().Instrs {
-		if other == instr {
-			return i
-		}
-	}
-	return -1
+	return succ[to.Block()]
 }
 
 // taintContainer marks a map, slice or channel as holding request-scoped
@@ -484,11 +546,42 @@ func (tr *tracker) taintCall(call *ssa.Call, v ssa.Value, src *source) {
 		tr.taint(call, src)
 		return
 	}
+	if common.Value == v && isIterator(v.Type()) {
+		// A range-over-func loop calls the iterator with the loop body as
+		// its yield function, whose parameters receive the elements.
+		tr.taintYield(common, src)
+		return
+	}
 	if tr.c.isCarrier(call.Type()) {
 		tr.taint(call, &source{pos: call.Pos(), label: carrierLabel(call.Type())})
 		return
 	}
 	tr.taintBuiltin(call, v, src)
+}
+
+func (tr *tracker) taintYield(call *ssa.CallCommon, src *source) {
+	for _, arg := range call.Args {
+		yield, ok := arg.(*ssa.Function)
+		if mc, isClosure := arg.(*ssa.MakeClosure); isClosure {
+			yield, ok = mc.Fn.(*ssa.Function)
+		}
+		if !ok {
+			continue
+		}
+		for _, p := range yield.Params {
+			tr.taint(p, src)
+		}
+	}
+}
+
+// isIterator reports whether t is an iter.Seq or iter.Seq2 shaped function.
+func isIterator(t types.Type) bool {
+	sig, ok := t.Underlying().(*types.Signature)
+	if !ok || sig.Params().Len() != 1 || sig.Results().Len() != 0 {
+		return false
+	}
+	yield, ok := sig.Params().At(0).Type().Underlying().(*types.Signature)
+	return ok && yield.Results().Len() == 1 && types.Identical(yield.Results().At(0).Type(), types.Typ[types.Bool])
 }
 
 // taintBuiltin handles append and copy. append may alias its first argument,
@@ -518,14 +611,6 @@ func refElements(t types.Type) bool {
 	return ok && aliasable(slice.Elem())
 }
 
-func aliasPreservingConvert(c *ssa.Convert) bool {
-	// Conversions between strings and byte or rune slices copy; the
-	// slice-to-array-pointer form is the one Convert that still aliases.
-	_, toPointer := c.Type().Underlying().(*types.Pointer)
-	_, fromSlice := c.X.Type().Underlying().(*types.Slice)
-	return toPointer && fromSlice
-}
-
 func (tr *tracker) taintOf(v ssa.Value) *source {
 	return tr.val[v]
 }
@@ -538,7 +623,7 @@ func (tr *tracker) bindingSource(mc *ssa.MakeClosure, b ssa.Value) *source {
 	}
 	root := tr.canonical(b)
 	for _, w := range tr.cells[root] {
-		if visible(w, mc, root) {
+		if tr.visible(w, mc, root) {
 			return w.src
 		}
 	}
@@ -548,10 +633,22 @@ func (tr *tracker) bindingSource(mc *ssa.MakeClosure, b ssa.Value) *source {
 // --- escape pass ------------------------------------------------------------
 
 // seedEscapes finds every location that provably outlives the handler:
-// package-level variables are escaped by definition, and the fixpoint loop
-// grows the set with containers stored into escaped locations, handed to
-// goroutines, put in the app State or passed to post-handler callbacks.
+// package-level variables are escaped by definition, and so are the
+// variables a handler closure captures from the function that registers it,
+// which live on for as long as the router keeps the closure. The fixpoint
+// loop grows the set with containers stored into escaped locations, handed
+// to goroutines, put in the app State or passed to post-handler callbacks.
 func (tr *tracker) seedEscapes() {
+	for _, fn := range tr.funcs {
+		if !tr.handles(fn) || tr.perRequest(fn.Parent()) {
+			continue
+		}
+		for _, fv := range fn.FreeVars {
+			if alloc, ok := tr.canonical(fv).(*ssa.Alloc); ok {
+				tr.escapedRoots[alloc] = &witness{kind: escapeCaptured, name: alloc.Comment, label: funcName(alloc.Parent())}
+			}
+		}
+	}
 	for changed := true; changed; {
 		changed = false
 		for _, instr := range tr.instrs {
@@ -580,6 +677,29 @@ func (tr *tracker) seedEscapes() {
 			}
 		}
 	}
+}
+
+// handles reports whether fn takes a context parameter, which makes it a
+// handler, middleware or custom context method.
+func (tr *tracker) handles(fn *ssa.Function) bool {
+	for _, p := range fn.Params {
+		if tr.c.isCarrier(p.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// perRequest reports whether fn runs once per request: it handles one, or
+// is nested in a function that does. The variables of such a function die
+// with the request, whatever captures them.
+func (tr *tracker) perRequest(fn *ssa.Function) bool {
+	for ; fn != nil; fn = fn.Parent() {
+		if tr.handles(fn) {
+			return true
+		}
+	}
+	return false
 }
 
 func (tr *tracker) escapeCallSinks(call *ssa.CallCommon) bool {
@@ -637,9 +757,14 @@ func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 		tr.escape(x.X, w)
 	case *ssa.TypeAssert:
 		tr.escape(x.X, w)
-	case *ssa.Convert:
-		if aliasPreservingConvert(x) {
-			tr.escape(x.X, w)
+	case *ssa.SliceToArrayPointer:
+		tr.escape(x.X, w)
+	case *ssa.Call:
+		// append stores its arguments in the slice it returns.
+		if builtin, ok := x.Call.Value.(*ssa.Builtin); ok && builtin.Name() == "append" {
+			for _, arg := range x.Call.Args {
+				tr.escape(arg, w)
+			}
 		}
 	default:
 	}
@@ -650,12 +775,20 @@ func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 // returns nil when it does not provably do so.
 func (tr *tracker) addrWitness(addr ssa.Value) *witness {
 	for _, loc := range tr.locations(addr) {
+		var w *witness
 		if g, ok := loc.root.(*ssa.Global); ok {
-			return &witness{kind: escapeGlobal, name: globalName(g, tr.c.pass.Pkg)}
+			w = &witness{kind: escapeGlobal, name: globalName(g, tr.c.pass.Pkg)}
+		} else if w, ok = tr.escapedRoots[loc.root]; !ok {
+			continue
 		}
-		if w, ok := tr.escapedRoots[loc.root]; ok {
-			return w
+		if loc.path == anyPath && !w.indirect {
+			// The write goes through a pointer loaded from the variable,
+			// into memory the variable merely refers to.
+			reached := *w
+			reached.indirect = true
+			w = &reached
 		}
+		return w
 	}
 	return nil
 }
@@ -679,6 +812,9 @@ func (tr *tracker) containerWitness(v ssa.Value) *witness {
 // steps through field and index selection, slicing and pointer loads, and
 // follows every edge of a phi, since a leak on one path is still a leak.
 func (tr *tracker) locations(addr ssa.Value) []location {
+	if locs, ok := tr.locs[addr]; ok {
+		return locs
+	}
 	var out []location
 	seen := make(map[location]bool)
 	var walk func(v ssa.Value, path string)
@@ -709,6 +845,7 @@ func (tr *tracker) locations(addr ssa.Value) []location {
 		}
 	}
 	walk(addr, "")
+	tr.locs[addr] = out
 	return out
 }
 
@@ -730,6 +867,18 @@ func (tr *tracker) canonical(v ssa.Value) ssa.Value {
 		}
 		v = next
 	}
+}
+
+// funcName renders a function for diagnostics: its name, or for a function
+// literal the named function it appears in.
+func funcName(fn *ssa.Function) string {
+	if fn.Parent() == nil {
+		return fn.Name()
+	}
+	for fn.Parent() != nil {
+		fn = fn.Parent()
+	}
+	return "a function literal in " + fn.Name()
 }
 
 func globalName(g *ssa.Global, from *types.Package) string {

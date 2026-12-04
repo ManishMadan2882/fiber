@@ -3,6 +3,7 @@
 package rawfast
 
 import (
+	"bufio"
 	"net"
 	"time"
 
@@ -49,4 +50,26 @@ func detached(ctx *fasthttp.RequestCtx) {
 	lastSeen = ctx.Time()
 	lastBody, _ = ctx.Request.BodyGunzip()
 	lastBody = ctx.Request.Header.AppendBytes(nil)
+}
+
+type aliasedCtx = fasthttp.RequestCtx
+
+func aliased(ctx *aliasedCtx) {
+	lastBody = ctx.UserAgent() // want `result of \(\*fasthttp\.RequestCtx\)\.UserAgent escapes the handler: stored in package-level variable lastBody`
+}
+
+func headerIterator(ctx *fasthttp.RequestCtx) {
+	for _, v := range ctx.Request.Header.All() {
+		lastBody = v // want `result of \(\*fasthttp\.RequestHeader\)\.All escapes the handler: stored in package-level variable lastBody`
+	}
+}
+
+func rawCallbacks(ctx *fasthttp.RequestCtx) {
+	ua := ctx.UserAgent()
+	ctx.SetBodyStreamWriter(func(w *bufio.Writer) { // want `result of \(\*fasthttp\.RequestCtx\)\.UserAgent escapes the handler: captured by a stream writer that runs after the handler returns`
+		_, _ = w.Write(ua)
+	})
+	ctx.Hijack(func(c net.Conn) { // want `result of \(\*fasthttp\.RequestCtx\)\.UserAgent escapes the handler: captured by a hijack handler that runs after the handler returns`
+		_, _ = c.Write(ua)
+	})
 }

@@ -17,6 +17,8 @@ const (
 	// requestCtxName is the one fasthttp type that is request-scoped by
 	// type alone; the other pooled types are tracked by provenance.
 	requestCtxName = "RequestCtx"
+	responseName   = "Response"
+	hijackName     = "Hijack"
 )
 
 // requestScopedMethods are the fiber.Ctx, fiber.Req and fiber.Res methods
@@ -68,7 +70,7 @@ var requestScopedMethods = map[string]bool{
 	"Request":        true,
 	requestCtxName:   true,
 	"RequestID":      true,
-	"Response":       true,
+	responseName:     true,
 	"Scheme":         true,
 	"Subdomains":     true,
 	"URI":            true,
@@ -156,7 +158,7 @@ var fasthttpPooled = map[string]bool{
 	"Request":        true,
 	requestCtxName:   true,
 	"RequestHeader":  true,
-	"Response":       true,
+	responseName:     true,
 	"ResponseHeader": true,
 	"URI":            true,
 }
@@ -263,7 +265,7 @@ func newContract(pass *analysis.Pass) *contract {
 			walk(p.Imports())
 		}
 	}
-	walk(append([]*types.Package{pass.Pkg}, pass.Pkg.Imports()...))
+	walk([]*types.Package{pass.Pkg})
 	if c.fiberPkg == nil && !importsFasthttp(seen) {
 		return nil
 	}
@@ -331,11 +333,11 @@ func isFiberPointer(t types.Type, names ...string) bool {
 }
 
 func pointee(t types.Type) *types.Named {
-	ptr, ok := t.(*types.Pointer)
+	ptr, ok := types.Unalias(t).(*types.Pointer)
 	if !ok {
 		return nil
 	}
-	named, ok := ptr.Elem().(*types.Named)
+	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
 	if !ok {
 		return nil
 	}
@@ -405,7 +407,7 @@ func (c *contract) requestField(t types.Type) bool {
 	if c.isCarrier(t) || c.implementsAny(types.NewPointer(t)) {
 		return true
 	}
-	named, ok := t.(*types.Named)
+	named, ok := types.Unalias(t).(*types.Named)
 	if !ok {
 		named = pointee(t)
 	}
@@ -413,15 +415,25 @@ func (c *contract) requestField(t types.Type) bool {
 		fasthttpPooled[named.Obj().Name()]
 }
 
-// receiverValue returns the ssa value the method is called on.
+// receiverValue returns the ssa value the method is called on. A call
+// through a method value such as f := c.Body goes to a closure binding the
+// receiver, so the closure stands in for it.
 func receiverValue(call *ssa.CallCommon) ssa.Value {
 	if call.IsInvoke() {
 		return call.Value
+	}
+	if mc, ok := call.Value.(*ssa.MakeClosure); ok && isBoundMethod(mc) {
+		return mc
 	}
 	if len(call.Args) > 0 {
 		return call.Args[0]
 	}
 	return nil
+}
+
+func isBoundMethod(mc *ssa.MakeClosure) bool {
+	fn, ok := mc.Fn.(*ssa.Function)
+	return ok && len(mc.Bindings) == 1 && strings.HasPrefix(fn.Synthetic, "bound method wrapper")
 }
 
 // releaseCall reports whether call opts the context out of pooling, see
@@ -458,24 +470,44 @@ func stateSet(call *ssa.CallCommon) (ssa.Value, bool) {
 // sent; the Hijack documentation already forbids touching the pooled Ctx.
 func (c *contract) postHandlerCallback(call *ssa.CallCommon) (ssa.Value, string, bool) {
 	callee := calledMethod(call)
-	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fiberPath {
+	if callee == nil || callee.Pkg() == nil || !c.registersCallback(call, callee) {
 		return nil, "", false
 	}
-	if !c.implementsAny(receiverType(call, callee)) {
+	arg, ok := lastArg(call)
+	if !ok {
 		return nil, "", false
 	}
-	switch callee.Name() {
-	case "SendStreamWriter":
-		if arg, ok := lastArg(call); ok {
-			return arg, "a stream writer that runs after the handler returns", true
+	if callee.Name() == hijackName {
+		return arg, "a hijack handler that runs after the handler returns", true
+	}
+	return arg, "a stream writer that runs after the handler returns", true
+}
+
+// registersCallback reports whether callee hands its last argument to the
+// server to run after the handler: fiber's SendStreamWriter and Hijack, and
+// the fasthttp methods they are built on, which raw fasthttp handlers call
+// directly.
+func (c *contract) registersCallback(call *ssa.CallCommon, callee *types.Func) bool {
+	recv := receiverType(call, callee)
+	switch callee.Pkg().Path() {
+	case fiberPath:
+		return (callee.Name() == "SendStreamWriter" || callee.Name() == hijackName) && c.implementsAny(recv)
+	case fasthttpPath:
+		named := pointee(recv)
+		if named == nil {
+			return false
 		}
-	case "Hijack":
-		if arg, ok := lastArg(call); ok {
-			return arg, "a hijack handler that runs after the handler returns", true
+		switch named.Obj().Name() {
+		case requestCtxName:
+			return callee.Name() == "SetBodyStreamWriter" || callee.Name() == hijackName
+		case responseName:
+			return callee.Name() == "SetBodyStreamWriter"
+		default:
+			return false
 		}
 	default:
+		return false
 	}
-	return nil, "", false
 }
 
 func lastArg(call *ssa.CallCommon) (ssa.Value, bool) {
@@ -576,7 +608,7 @@ func aliasable(t types.Type) bool {
 }
 
 func isTime(t types.Type) bool {
-	named, ok := t.(*types.Named)
+	named, ok := types.Unalias(t).(*types.Named)
 	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "time" && named.Obj().Name() == "Time"
 }
 

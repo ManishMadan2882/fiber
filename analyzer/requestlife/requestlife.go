@@ -24,11 +24,13 @@ Values obtained from a fiber.Ctx — the context itself and the strings, byte
 slices and maps its request-scoped methods return — alias pooled memory that
 Fiber reuses for the next request once the handler returns. The analyzer
 reports statically proven paths on which such a value outlives the handler:
-stores to package-level variables and to containers reachable from them,
+stores to package-level variables, to variables a handler closure captures
+from the function registering it, and to containers reachable from either,
 hand-offs to goroutines, writes to the application State, and captures by
 stream writers or hijack handlers that run after the handler returns.
-Copy the data first (strings.Clone, bytes.Clone) or enable the Immutable
-setting; a function that calls Abandon or ScheduleReclaim manages the
+Copy the data first (strings.Clone, bytes.Clone); the Immutable setting
+makes the values safe at run time, but configuration is invisible to the
+analyzer. A function that calls Abandon or ScheduleReclaim manages the
 request lifetime itself and is not checked.`
 
 var errNoSSA = errors.New("requestlife: buildssa result missing")
@@ -110,7 +112,9 @@ func report(tr *tracker, released map[*ssa.Function]bool) {
 		}
 		switch i := instr.(type) {
 		case *ssa.Store:
-			r.store(i.Pos(), tr.taintOf(i.Val), tr.addrWitness(i.Addr))
+			if !packsVarargs(i) {
+				r.store(i.Pos(), tr.taintOf(i.Val), tr.addrWitness(i.Addr))
+			}
 		case *ssa.MapUpdate:
 			w := tr.containerWitness(i.Map)
 			r.store(i.Pos(), tr.taintOf(i.Key), w)
@@ -124,6 +128,17 @@ func report(tr *tracker, released map[*ssa.Function]bool) {
 		default:
 		}
 	}
+}
+
+// packsVarargs reports whether store fills the array behind a variadic
+// argument list. The leak, if any, is where the call stores the slice.
+func packsVarargs(store *ssa.Store) bool {
+	ia, ok := store.Addr.(*ssa.IndexAddr)
+	if !ok {
+		return false
+	}
+	alloc, ok := ia.X.(*ssa.Alloc)
+	return ok && alloc.Comment == "varargs"
 }
 
 type reportKey struct {
@@ -140,8 +155,8 @@ func (r *reporter) store(pos token.Pos, src *source, w *witness) {
 	if src == nil || w == nil {
 		return
 	}
-	if w.kind == escapeGlobal && !w.indirect {
-		r.emit(pos, src, "stored in package-level variable "+w.name)
+	if variable := w.variable(); variable != "" && !w.indirect {
+		r.emit(pos, src, "stored in "+variable)
 		return
 	}
 	r.emit(pos, src, "stored in "+w.reach())
@@ -151,8 +166,8 @@ func (r *reporter) send(pos token.Pos, src *source, w *witness) {
 	if src == nil || w == nil {
 		return
 	}
-	if w.kind == escapeGlobal {
-		r.emit(pos, src, "sent on a channel reachable from package-level variable "+w.name)
+	if variable := w.variable(); variable != "" {
+		r.emit(pos, src, "sent on a channel reachable from "+variable)
 		return
 	}
 	r.emit(pos, src, "sent on a channel in "+w.reach())

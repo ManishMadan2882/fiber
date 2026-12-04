@@ -18,6 +18,8 @@
 //
 //   - stores to package-level variables, including fields, map entries,
 //     slice elements and containers reachable from them
+//   - stores to variables a handler closure captures from the function
+//     registering it, which live as long as the router keeps the handler
 //   - values passed to or captured by a goroutine, including captures by
 //     reference that are written after the goroutine starts
 //   - sends on channels reachable from package-level variables
@@ -38,10 +40,13 @@
 // as tests do, manages its own lifetime and is not tracked.
 //
 // Copying data out of the request buffers ends the tracking: string/[]byte
-// conversions, string concatenation, appending bytes, and calls such as
-// strings.Clone, utils.CopyString or fmt.Sprintf. Assigning the copy back to
-// the variable (id = strings.Clone(id)) clears the variable from that point
-// on. Methods that already return detached or app-owned data (Method,
+// conversions, appending bytes, and calls such as strings.Clone,
+// utils.CopyString or fmt.Sprintf. String concatenation is treated as a copy
+// too, which it is unless every other operand is empty at run time.
+// Assigning the copy back to the same variable or field in the same function
+// (id = strings.Clone(id)) clears it from that point on. The Immutable
+// setting makes the values safe at run time, but configuration is invisible
+// to the analyzer: copy explicitly instead. Methods that already return detached or app-owned data (Method,
 // BaseURL, FullURL, CookieNames, Route, ...) are never sources.
 //
 // A function that calls Abandon or ScheduleReclaim — directly or through

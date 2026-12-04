@@ -7,6 +7,7 @@ package fasthttp
 
 import (
 	"bufio"
+	"iter"
 	"net"
 	"time"
 )
@@ -28,6 +29,10 @@ func (ctx *RequestCtx) RemoteAddr() net.Addr { return nil }
 
 func (ctx *RequestCtx) Time() time.Time { return time.Time{} }
 
+func (ctx *RequestCtx) SetBodyStreamWriter(sw StreamWriter) {}
+
+func (ctx *RequestCtx) Hijack(handler HijackHandler) {}
+
 type Request struct {
 	Header RequestHeader
 }
@@ -46,11 +51,15 @@ type Response struct {
 
 func (resp *Response) Body() []byte { return nil }
 
+func (resp *Response) SetBodyStreamWriter(sw StreamWriter) {}
+
 type RequestHeader struct{}
 
 func (h *RequestHeader) Peek(key string) []byte { return nil }
 
 func (h *RequestHeader) AppendBytes(dst []byte) []byte { return dst }
+
+func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] { return nil }
 
 type ResponseHeader struct{}
 

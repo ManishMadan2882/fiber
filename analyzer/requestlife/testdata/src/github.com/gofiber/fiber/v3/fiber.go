@@ -40,6 +40,7 @@ type Ctx interface {
 	Req() Req
 	Request() *fasthttp.Request
 	RequestCtx() *fasthttp.RequestCtx
+	Response() *fasthttp.Response
 	Res() Res
 	SendStreamWriter(streamWriter func(*bufio.Writer)) error
 	SendString(body string) error
