@@ -22,7 +22,8 @@
 //     registering it, which live as long as the router keeps the handler
 //   - values passed to or captured by a goroutine, including captures by
 //     reference that are written after the goroutine starts
-//   - sends on channels reachable from package-level variables
+//   - sends on channels that are reachable from either, or shared with a
+//     goroutine
 //   - keys and values stored in the application State
 //   - captures by SendStreamWriter and Hijack callbacks, which run after
 //     the handler returns
@@ -46,8 +47,10 @@
 // Assigning the copy back to the same variable or field in the same function
 // (id = strings.Clone(id)) clears it from that point on. The Immutable
 // setting makes the values safe at run time, but configuration is invisible
-// to the analyzer: copy explicitly instead. Methods that already return detached or app-owned data (Method,
-// BaseURL, FullURL, CookieNames, Route, ...) are never sources.
+// to the analyzer: copy explicitly instead. Methods that already return
+// detached or app-owned data (Method, BaseURL, FullURL, CookieNames, Route,
+// ...) are never sources, and neither are the names, values and file names
+// of a multipart form, which mime/multipart parses into memory of its own.
 //
 // A function that calls Abandon or ScheduleReclaim — directly or through
 // another function of its package — has opted out of the pooling contract
@@ -56,11 +59,12 @@
 //
 // # Limitations
 //
-// The analysis is intraprocedural. A fiber context passed to another
-// function is analyzed there, because the parameter's type carries the
-// contract; a plain string or []byte parameter does not, so a helper that
-// stores its argument in a global is reported only if the analyzer can see
-// request data flowing in at a call site within the same function tree.
+// The analysis covers one function and the function literals it contains,
+// which share variables and receive request data as arguments. A fiber
+// context passed to another function is analyzed there, because the
+// parameter's type carries the contract; a plain string or []byte parameter
+// does not, so a separate helper that stores its argument in a global is not
+// reported.
 // Writes through pointer parameters, stores into method-based containers
 // (sync.Map, caches) and retention by unknown callbacks (time.AfterFunc,
 // custom worker pools) are likewise not proven and not reported. A call the

@@ -1,3 +1,4 @@
+// Stream writers and hijack handlers run after the handler has returned.
 package leaks
 
 import (
@@ -6,21 +7,6 @@ import (
 
 	fiber "github.com/gofiber/fiber/v3"
 )
-
-func stateLeak(c fiber.Ctx) error {
-	c.App().State().Set("token", c.Get("Authorization")) // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in the application State`
-	return c.Next()
-}
-
-func stateCtxLeak(c fiber.Ctx) error {
-	c.App().State().Set("ctx", c) // want `fiber\.Ctx escapes the handler: stored in the application State`
-	return c.Next()
-}
-
-func stateCopiedValue(c fiber.Ctx) error {
-	c.App().State().Set("method", c.Method())
-	return c.Next()
-}
 
 func streamWriterLeak(c fiber.Ctx) error {
 	return c.SendStreamWriter(func(w *bufio.Writer) { // want `fiber\.Ctx escapes the handler: captured by a stream writer that runs after the handler returns`
@@ -40,6 +26,14 @@ func streamWriterCopied(c fiber.Ctx) error {
 	return c.SendStreamWriter(func(w *bufio.Writer) {
 		_, _ = w.WriteString(id)
 	})
+}
+
+func responseStreamWriter(c fiber.Ctx) error {
+	id := c.Get("X-Request-ID")
+	c.Response().SetBodyStreamWriter(func(w *bufio.Writer) { // want `result of \(fiber\.Ctx\)\.Get escapes the handler: captured by a stream writer that runs after the handler returns`
+		_, _ = w.WriteString(id)
+	})
+	return nil
 }
 
 func hijackLeak(c fiber.Ctx) error {

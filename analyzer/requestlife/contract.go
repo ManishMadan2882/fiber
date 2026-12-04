@@ -4,7 +4,6 @@ import (
 	"go/types"
 	"strings"
 
-	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -15,7 +14,10 @@ const (
 	utilsStringsPath = "github.com/gofiber/utils/v2/strings"
 
 	// requestCtxName is the one fasthttp type that is request-scoped by
-	// type alone; the other pooled types are tracked by provenance.
+	// type alone. The other pooled fasthttp types (Request, Response, URI,
+	// the header types) also back fiber's HTTP client, where the caller owns
+	// their lifetime, so they are tracked by provenance instead — see
+	// fasthttpPooled and fasthttpDerived.
 	requestCtxName = "RequestCtx"
 	responseName   = "Response"
 	hijackName     = "Hijack"
@@ -31,8 +33,8 @@ const (
 // carrier obtained from a request-scoped value is request-scoped by type.
 //
 // Test_RequestScopedMethods_MatchFiberAPI walks the real interfaces and fails
-// when a data-returning method is neither here nor in retainSafeMethods, so
-// new API has to pick a side.
+// when a data-returning method is neither here nor in its retain-safe list,
+// so new API has to pick a side.
 var requestScopedMethods = map[string]bool{
 	"AcceptEncoding": true,
 	"AcceptLanguage": true,
@@ -77,48 +79,6 @@ var requestScopedMethods = map[string]bool{
 	"UserAgent":      true,
 }
 
-// retainSafeMethods return data a caller may keep past the handler: the
-// implementation detaches it from the request buffers (Method and FullURL
-// copy, BaseURL and String build fresh strings, AllCookies, GetCookies and
-// CookieNames allocate), hands out app-owned state (App, Route, Endpoint,
-// FullPath, MountPath, GetRouteURL) or connection-owned state (LocalAddr,
-// RemoteAddr, ClientHelloInfo), or echoes caller-provided data (the Accepts
-// family returns one of its offers, Locals and Value return what the caller
-// stored, Context returns the caller-set context, Done is always nil). The
-// table exists for Test_RequestScopedMethods_MatchFiberAPI; the analyzer
-// itself only consults requestScopedMethods.
-var retainSafeMethods = map[string]bool{
-	"Accepts":                  true,
-	"AcceptsCharsets":          true,
-	"AcceptsEncodings":         true,
-	"AcceptsLanguages":         true,
-	"AcceptsLanguagesExtended": true,
-	"AllCookies":               true,
-	"App":                      true,
-	"BaseURL":                  true,
-	"ClientHelloInfo":          true,
-	"Context":                  true,
-	"CookieNames":              true,
-	"Done":                     true,
-	"Endpoint":                 true,
-	"FullPath":                 true,
-	"FullURL":                  true,
-	"GetCookie":                true,
-	"GetCookies":               true,
-	"GetRouteURL":              true,
-	"LocalAddr":                true,
-	"Locals":                   true,
-	"Method":                   true,
-	"MountPath":                true,
-	"Port":                     true,
-	"Range":                    true,
-	"RemoteAddr":               true,
-	"Route":                    true,
-	"RouteName":                true,
-	"String":                   true, //nolint:usestdlibvars // the String method name, not go/constant.Kind
-	"Value":                    true,
-}
-
 // requestScopedFuncs are the fiber package functions that take the Ctx as
 // their first argument and return request memory. The generic accessors
 // return the string they read unchanged when V is string or []byte, and
@@ -128,23 +88,6 @@ var requestScopedFuncs = map[string]bool{
 	"GetReqHeader": true,
 	"Params":       true,
 	"Query":        true,
-}
-
-// retainSafeFuncs are the fiber package functions taking the Ctx that return
-// data a caller may keep: Locals returns what the caller stored. Like
-// retainSafeMethods, the table exists for the API ratchet test.
-var retainSafeFuncs = map[string]bool{
-	"Locals": true,
-}
-
-// fasthttpCarriers are the fasthttp types that are request-scoped wherever
-// they appear. Only RequestCtx qualifies: it exists solely as the server's
-// per-request context. The other pooled fasthttp types (Request, Response,
-// URI, the header types) also back fiber's HTTP client, where the caller
-// owns their lifetime, so they are tracked by provenance instead — see
-// fasthttpPooled and fasthttpDerived.
-var fasthttpCarriers = map[string]bool{
-	requestCtxName: true,
 }
 
 // fasthttpPooled are the fasthttp types whose methods return views into the
@@ -231,54 +174,47 @@ var releaseMethods = map[string]bool{
 	"ScheduleReclaim": true,
 }
 
-// contract resolves the fiber and fasthttp types the analyzed package can
-// see. Interfaces may be nil when the package does not import fiber (it can
-// still pass fasthttp values around).
+// contract resolves the fiber types the analyzed package can see. The
+// interfaces are nil when the package reaches fasthttp without fiber.
 type contract struct {
-	pass     *analysis.Pass
+	pkg      *types.Package // the package under analysis
 	ctx      *types.Interface
 	req      *types.Interface
 	res      *types.Interface
-	fiberPkg *types.Package
 	carriers map[types.Type]bool // isCarrier memo; checked once per value
 }
 
-// newContract looks fiber up in the package under analysis and its
-// (transitive) imports. It returns nil when neither fiber nor fasthttp is
-// visible, which lets run skip the package outright.
-func newContract(pass *analysis.Pass) *contract {
-	c := &contract{pass: pass, carriers: make(map[types.Type]bool)}
+// newContract looks fiber up in pkg and its transitive imports. It returns
+// nil when neither fiber nor fasthttp is visible, which lets run skip the
+// package outright.
+func newContract(pkg *types.Package) *contract {
+	c := &contract{pkg: pkg, carriers: make(map[types.Type]bool)}
+	sawFasthttp := false
 	seen := make(map[*types.Package]bool)
-	var walk func(pkgs []*types.Package)
-	walk = func(pkgs []*types.Package) {
-		for _, p := range pkgs {
-			if seen[p] {
-				continue
-			}
-			seen[p] = true
-			if p.Path() == fiberPath {
-				c.fiberPkg = p
-				c.ctx = namedInterface(p, "Ctx")
-				c.req = namedInterface(p, "Req")
-				c.res = namedInterface(p, "Res")
-			}
-			walk(p.Imports())
+	var walk func(p *types.Package)
+	walk = func(p *types.Package) {
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		switch p.Path() {
+		case fiberPath:
+			c.ctx = namedInterface(p, "Ctx")
+			c.req = namedInterface(p, "Req")
+			c.res = namedInterface(p, "Res")
+		case fasthttpPath:
+			sawFasthttp = true
+		default:
+		}
+		for _, imp := range p.Imports() {
+			walk(imp)
 		}
 	}
-	walk([]*types.Package{pass.Pkg})
-	if c.fiberPkg == nil && !importsFasthttp(seen) {
+	walk(pkg)
+	if c.ctx == nil && !sawFasthttp {
 		return nil
 	}
 	return c
-}
-
-func importsFasthttp(seen map[*types.Package]bool) bool {
-	for p := range seen {
-		if p.Path() == fasthttpPath {
-			return true
-		}
-	}
-	return false
 }
 
 func namedInterface(pkg *types.Package, name string) *types.Interface {
@@ -301,47 +237,34 @@ func (c *contract) isCarrier(t types.Type) bool {
 	if cached, ok := c.carriers[t]; ok {
 		return cached
 	}
-	carrier := isFiberPointer(t, "Bind", "Redirect") || isFasthttpCarrier(t) || c.implementsAny(t)
+	carrier := pointerTo(t, fiberPath, "Bind") || pointerTo(t, fiberPath, "Redirect") ||
+		pointerTo(t, fasthttpPath, requestCtxName) || c.implementsAny(t)
 	c.carriers[t] = carrier
 	return carrier
 }
 
-func isFasthttpCarrier(t types.Type) bool {
-	named := pointee(t)
-	if named == nil {
+func (c *contract) implementsAny(t types.Type) bool {
+	if t == nil {
 		return false
 	}
-	obj := named.Obj()
-	return obj.Pkg() != nil && obj.Pkg().Path() == fasthttpPath && fasthttpCarriers[obj.Name()]
-}
-
-func isFiberPointer(t types.Type, names ...string) bool {
-	named := pointee(t)
-	if named == nil {
-		return false
-	}
-	obj := named.Obj()
-	if obj.Pkg() == nil || obj.Pkg().Path() != fiberPath {
-		return false
-	}
-	for _, name := range names {
-		if obj.Name() == name {
+	for _, iface := range []*types.Interface{c.ctx, c.req, c.res} {
+		if iface != nil && types.Implements(t, iface) {
 			return true
 		}
 	}
 	return false
 }
 
-func pointee(t types.Type) *types.Named {
-	ptr, ok := types.Unalias(t).(*types.Pointer)
-	if !ok {
-		return nil
+// requestField reports whether a field of type t, selected from a context,
+// is part of the request: another context, such as the DefaultCtx embedded
+// in a custom context, or one of the pooled fasthttp objects. Any other field
+// of a custom context is the application's own state.
+func (c *contract) requestField(t types.Type) bool {
+	if c.isCarrier(t) || c.implementsAny(types.NewPointer(t)) {
+		return true
 	}
-	named, ok := types.Unalias(ptr.Elem()).(*types.Named)
-	if !ok {
-		return nil
-	}
-	return named
+	named := namedType(t)
+	return inPackage(named, fasthttpPath) && fasthttpPooled[named.Obj().Name()]
 }
 
 // requestScopedCall reports whether call returns request memory when its
@@ -354,8 +277,8 @@ func pointee(t types.Type) *types.Named {
 // contract. The package-level accessors take the context as their first
 // argument, which plays the receiver's part.
 func (c *contract) requestScopedCall(call *ssa.CallCommon) (ssa.Value, string, bool) {
-	callee := calledMethod(call)
-	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fiberPath {
+	callee := calleeIn(call, fiberPath)
+	if callee == nil {
 		return nil, "", false
 	}
 	recv := receiverType(call, callee)
@@ -376,13 +299,12 @@ func (c *contract) requestScopedCall(call *ssa.CallCommon) (ssa.Value, string, b
 // for the diagnostic. The result is request-scoped only when the receiver
 // is, which the taint pass decides.
 func fasthttpDerived(call *ssa.CallCommon) (ssa.Value, string, bool) {
-	callee := calledMethod(call)
-	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fasthttpPath ||
-		fasthttpDetached[callee.Name()] || strings.HasPrefix(callee.Name(), "Append") {
+	callee := calleeIn(call, fasthttpPath)
+	if callee == nil || fasthttpDetached[callee.Name()] || strings.HasPrefix(callee.Name(), "Append") {
 		return nil, "", false
 	}
 	recv := receiverType(call, callee)
-	named := pointee(recv)
+	named := namedType(recv)
 	if named == nil || !fasthttpPooled[named.Obj().Name()] || !aliasableResults(callee) {
 		return nil, "", false
 	}
@@ -399,20 +321,102 @@ func substringCall(call *ssa.CallCommon) bool {
 	return substringFuncs[callee.Pkg().Path()][callee.Name()]
 }
 
-// requestField reports whether a field of type t, selected from a context,
-// is part of the request: another context, such as the DefaultCtx embedded
-// in a custom context, or one of the pooled fasthttp objects. Any other field
-// of a custom context is the application's own state.
-func (c *contract) requestField(t types.Type) bool {
-	if c.isCarrier(t) || c.implementsAny(types.NewPointer(t)) {
-		return true
+// releaseCall reports whether call opts the context out of pooling, see
+// releaseMethods.
+func releaseCall(call *ssa.CallCommon) bool {
+	callee := calleeIn(call, fiberPath)
+	return callee != nil && releaseMethods[callee.Name()]
+}
+
+// stateSet reports whether call stores into the app-lifetime fiber State,
+// returning the key and value it retains.
+func stateSet(call *ssa.CallCommon) ([]ssa.Value, bool) {
+	callee := calleeIn(call, fiberPath)
+	if callee == nil || callee.Name() != "Set" || !pointerTo(receiverType(call, callee), fiberPath, "State") {
+		return nil, false
 	}
-	named, ok := types.Unalias(t).(*types.Named)
+	// Static call to (*State).Set: args are receiver, key, value.
+	if len(call.Args) == 3 {
+		return call.Args[1:], true
+	}
+	return nil, false
+}
+
+// postHandlerCallback returns the callback argument of a call that the
+// server invokes after the handler has returned, with a label for the
+// diagnostic: fiber's SendStreamWriter and Hijack, and the fasthttp methods
+// they are built on, which raw fasthttp handlers call directly. The Hijack
+// documentation already forbids touching the pooled Ctx.
+func (c *contract) postHandlerCallback(call *ssa.CallCommon) (ssa.Value, string, bool) {
+	callee := calledMethod(call)
+	if callee == nil || callee.Pkg() == nil || len(call.Args) == 0 || !c.registersCallback(call, callee) {
+		return nil, "", false
+	}
+	arg := call.Args[len(call.Args)-1]
+	if callee.Name() == hijackName {
+		return arg, "a hijack handler that runs after the handler returns", true
+	}
+	return arg, "a stream writer that runs after the handler returns", true
+}
+
+func (c *contract) registersCallback(call *ssa.CallCommon, callee *types.Func) bool {
+	recv := receiverType(call, callee)
+	switch callee.Pkg().Path() {
+	case fiberPath:
+		return (callee.Name() == "SendStreamWriter" || callee.Name() == hijackName) && c.implementsAny(recv)
+	case fasthttpPath:
+		switch {
+		case pointerTo(recv, fasthttpPath, requestCtxName):
+			return callee.Name() == "SetBodyStreamWriter" || callee.Name() == hijackName
+		case pointerTo(recv, fasthttpPath, responseName):
+			return callee.Name() == "SetBodyStreamWriter"
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// calledMethod returns the function or method a call resolves to, both for
+// interface invocations and for static calls, or nil for a call through a
+// function value.
+func calledMethod(call *ssa.CallCommon) *types.Func {
+	if call.IsInvoke() {
+		return call.Method
+	}
+	callee := call.StaticCallee()
+	if callee == nil {
+		return nil
+	}
+	if origin := callee.Origin(); origin != nil {
+		callee = origin
+	}
+	fn, ok := callee.Object().(*types.Func)
 	if !ok {
-		named = pointee(t)
+		return nil
 	}
-	return named != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == fasthttpPath &&
-		fasthttpPooled[named.Obj().Name()]
+	return fn
+}
+
+// calleeIn returns the function a call resolves to when it belongs to the
+// package with the given path.
+func calleeIn(call *ssa.CallCommon, path string) *types.Func {
+	callee := calledMethod(call)
+	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != path {
+		return nil
+	}
+	return callee
+}
+
+func receiverType(call *ssa.CallCommon, callee *types.Func) types.Type {
+	if call.IsInvoke() {
+		return call.Value.Type()
+	}
+	if recv := callee.Signature().Recv(); recv != nil {
+		return recv.Type()
+	}
+	return nil
 }
 
 // receiverValue returns the ssa value the method is called on. A call
@@ -436,133 +440,8 @@ func isBoundMethod(mc *ssa.MakeClosure) bool {
 	return ok && len(mc.Bindings) == 1 && strings.HasPrefix(fn.Synthetic, "bound method wrapper")
 }
 
-// releaseCall reports whether call opts the context out of pooling, see
-// releaseMethods.
-func releaseCall(call *ssa.CallCommon) bool {
-	callee := calledMethod(call)
-	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fiberPath {
-		return false
-	}
-	return releaseMethods[callee.Name()]
-}
-
-// stateSet reports whether call stores into the app-lifetime fiber State,
-// returning the key and value it retains.
-func stateSet(call *ssa.CallCommon) ([]ssa.Value, bool) {
-	callee := calledMethod(call)
-	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fiberPath || callee.Name() != "Set" {
-		return nil, false
-	}
-	if !isFiberPointer(receiverType(call, callee), "State") {
-		return nil, false
-	}
-	// Static call to (*State).Set: args are receiver, key, value.
-	if len(call.Args) == 3 {
-		return call.Args[1:], true
-	}
-	return nil, false
-}
-
-// postHandlerCallback returns the callback argument of a call that fiber
-// invokes after the handler has returned, with a label for the diagnostic.
-// SendStreamWriter hands its argument to fasthttp as the response body
-// writer, and a Hijack handler takes over the connection once the response is
-// sent; the Hijack documentation already forbids touching the pooled Ctx.
-func (c *contract) postHandlerCallback(call *ssa.CallCommon) (ssa.Value, string, bool) {
-	callee := calledMethod(call)
-	if callee == nil || callee.Pkg() == nil || !c.registersCallback(call, callee) {
-		return nil, "", false
-	}
-	arg, ok := lastArg(call)
-	if !ok {
-		return nil, "", false
-	}
-	if callee.Name() == hijackName {
-		return arg, "a hijack handler that runs after the handler returns", true
-	}
-	return arg, "a stream writer that runs after the handler returns", true
-}
-
-// registersCallback reports whether callee hands its last argument to the
-// server to run after the handler: fiber's SendStreamWriter and Hijack, and
-// the fasthttp methods they are built on, which raw fasthttp handlers call
-// directly.
-func (c *contract) registersCallback(call *ssa.CallCommon, callee *types.Func) bool {
-	recv := receiverType(call, callee)
-	switch callee.Pkg().Path() {
-	case fiberPath:
-		return (callee.Name() == "SendStreamWriter" || callee.Name() == hijackName) && c.implementsAny(recv)
-	case fasthttpPath:
-		named := pointee(recv)
-		if named == nil {
-			return false
-		}
-		switch named.Obj().Name() {
-		case requestCtxName:
-			return callee.Name() == "SetBodyStreamWriter" || callee.Name() == hijackName
-		case responseName:
-			return callee.Name() == "SetBodyStreamWriter"
-		default:
-			return false
-		}
-	default:
-		return false
-	}
-}
-
-func lastArg(call *ssa.CallCommon) (ssa.Value, bool) {
-	if len(call.Args) == 0 {
-		return nil, false
-	}
-	return call.Args[len(call.Args)-1], true
-}
-
-func (c *contract) implementsAny(recv types.Type) bool {
-	if recv == nil {
-		return false
-	}
-	for _, iface := range []*types.Interface{c.ctx, c.req, c.res} {
-		if iface != nil && types.Implements(recv, iface) {
-			return true
-		}
-	}
-	return false
-}
-
-// calledMethod returns the method a call resolves to, both for interface
-// invocations and for static calls, or nil for a call through a function
-// value.
-func calledMethod(call *ssa.CallCommon) *types.Func {
-	if call.IsInvoke() {
-		return call.Method
-	}
-	callee := call.StaticCallee()
-	if callee == nil {
-		return nil
-	}
-	if origin := callee.Origin(); origin != nil {
-		callee = origin
-	}
-	fn, ok := callee.Object().(*types.Func)
-	if !ok {
-		return nil
-	}
-	return fn
-}
-
-func receiverType(call *ssa.CallCommon, callee *types.Func) types.Type {
-	if call.IsInvoke() {
-		return call.Value.Type()
-	}
-	if recv := callee.Signature().Recv(); recv != nil {
-		return recv.Type()
-	}
-	return nil
-}
-
 // aliasableResults reports whether any result of fn can reference memory
-// owned by someone else: strings, slices, maps and pointers alias, while pure
-// scalars, bools and time values cannot.
+// owned by someone else.
 func aliasableResults(fn *types.Func) bool {
 	results := fn.Signature().Results()
 	for i := range results.Len() {
@@ -576,14 +455,15 @@ func aliasableResults(fn *types.Func) bool {
 // aliasable reports whether a value of type t can hold a reference into the
 // request buffers. It is the gate for both taint propagation and reporting:
 // a bool or an int copied out of request data carries nothing that goes
-// stale.
+// stale, and neither does a time.Time, whose only pointer is its Location.
 func aliasable(t types.Type) bool {
-	if isTime(t) {
-		return false // its only pointer is the *time.Location, which is never request memory
+	if isNamed(t, "time", "Time") {
+		return false
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
-		return u.Info()&types.IsString != 0
+		// unsafe.Pointer is also the type of a map range iterator.
+		return u.Info()&types.IsString != 0 || u.Kind() == types.UnsafePointer
 	case *types.Slice, *types.Map, *types.Chan, *types.Pointer, *types.Interface, *types.Signature:
 		return true
 	case *types.Array:
@@ -607,31 +487,64 @@ func aliasable(t types.Type) bool {
 	}
 }
 
-// isMultipart reports whether t is, or points to, a mime/multipart type.
-// fasthttp parses multipart forms with that package into Go-allocated
-// memory, so only the uploaded files' temporary storage goes with the
-// request, not the names and values read from the form.
-func isMultipart(t types.Type) bool {
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok {
-		named = pointee(t)
+// holdsFiles reports whether t reaches a *multipart.FileHeader, whose
+// uploaded content lives in temporary storage reclaimed with the request.
+// The names and values of a multipart form are parsed by mime/multipart into
+// memory of their own and are safe to keep.
+func holdsFiles(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		return isNamed(u.Elem(), "mime/multipart", "FileHeader") || holdsFiles(u.Elem())
+	case *types.Slice:
+		return holdsFiles(u.Elem())
+	case *types.Map:
+		return holdsFiles(u.Elem())
+	default:
+		return false
 	}
-	return named != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "mime/multipart"
 }
 
-func isTime(t types.Type) bool {
+// namedType returns the named type t is or points to, aliases resolved.
+func namedType(t types.Type) *types.Named {
+	if t == nil {
+		return nil
+	}
+	t = types.Unalias(t)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, ok := t.(*types.Named)
+	if !ok {
+		return nil
+	}
+	return named
+}
+
+func inPackage(named *types.Named, path string) bool {
+	return named != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == path
+}
+
+// isNamed reports whether t, aliases resolved, is the named type path.name.
+func isNamed(t types.Type, path, name string) bool {
 	named, ok := types.Unalias(t).(*types.Named)
-	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "time" && named.Obj().Name() == "Time"
+	return ok && inPackage(named, path) && named.Obj().Name() == name
+}
+
+// pointerTo reports whether t is a pointer to the named type path.name.
+func pointerTo(t types.Type, path, name string) bool {
+	if t == nil {
+		return false
+	}
+	ptr, ok := types.Unalias(t).(*types.Pointer)
+	return ok && isNamed(ptr.Elem(), path, name)
 }
 
 // methodLabel renders a method for diagnostics, such as "(fiber.Ctx).Body".
 func methodLabel(recv types.Type, name string) string {
-	qualifier := func(p *types.Package) string { return p.Name() }
-	return "(" + types.TypeString(recv, qualifier) + ")." + name
+	return "(" + typeLabel(recv) + ")." + name
 }
 
-// carrierLabel renders a carrier type for diagnostics, such as "fiber.Ctx".
-func carrierLabel(t types.Type) string {
-	qualifier := func(p *types.Package) string { return p.Name() }
-	return types.TypeString(t, qualifier)
+// typeLabel renders a type for diagnostics, such as "fiber.Ctx".
+func typeLabel(t types.Type) string {
+	return types.TypeString(t, func(p *types.Package) string { return p.Name() })
 }

@@ -30,3 +30,29 @@ func takeOver(c fiber.Ctx) error {
 	c.Abandon()
 	return nil
 }
+
+func reclaimScheduled(c fiber.Ctx) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = c.Params("id")
+	}()
+	c.ScheduleReclaim(done, func() {})
+	return nil
+}
+
+// siblingHandlers declares two handlers in one function: the first opts out
+// of the pooling contract, which says nothing about the second.
+func siblingHandlers() []func(fiber.Ctx) error {
+	return []func(fiber.Ctx) error{
+		func(c fiber.Ctx) error {
+			c.Abandon()
+			lastCtx = c
+			return nil
+		},
+		func(c fiber.Ctx) error {
+			lastBody = c.Body() // want `result of \(fiber\.Ctx\)\.Body escapes the handler: stored in package-level variable lastBody`
+			return nil
+		},
+	}
+}

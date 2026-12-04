@@ -6,8 +6,6 @@ import (
 	fiber "github.com/gofiber/fiber/v3"
 )
 
-var tokenCh = make(chan string, 1)
-
 func captureCtx(c fiber.Ctx) error {
 	go func() { // want `fiber\.Ctx escapes the handler: captured by a goroutine`
 		_ = c.Params("id")
@@ -77,6 +75,18 @@ func storedClosure(c fiber.Ctx) error {
 func sendOnPackageChannel(c fiber.Ctx) error {
 	tokenCh <- c.Query("token") // want `result of \(fiber\.Ctx\)\.Query escapes the handler: sent on a channel reachable from package-level variable tokenCh`
 	return c.Next()
+}
+
+func drain(ch <-chan string) {
+	for range ch {
+	}
+}
+
+func sendToWorker(c fiber.Ctx) error {
+	ch := make(chan string, 1)
+	go drain(ch)
+	ch <- c.Get("X-Id") // want `result of \(fiber\.Ctx\)\.Get escapes the handler: sent on a channel shared with a goroutine`
+	return nil
 }
 
 // capturedSlice taints the captured variable only after the goroutine is

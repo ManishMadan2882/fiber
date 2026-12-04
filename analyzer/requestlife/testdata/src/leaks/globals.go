@@ -4,24 +4,47 @@ package leaks
 
 import (
 	"mime/multipart"
+	"strings"
 
 	fiber "github.com/gofiber/fiber/v3"
 )
 
 var (
-	lastBody []byte
-	lastCtx  fiber.Ctx
-	lastTok  string
-	sink     any
-	cache    = map[string]string{}
-	registry struct{ body []byte }
-	ids      []string
-	saved    *record
-	lastForm *multipart.Form
+	lastBody    []byte
+	lastCtx     fiber.Ctx
+	lastTok     string
+	lastN       int
+	lastAny     any
+	sink        any
+	cache       = map[string]string{}
+	registry    struct{ body []byte }
+	ids         []string
+	saved       *record
+	savedRecord record
+	entries     []*entry
+	holders     []*holder
+	holderPtr   *holder
+	lastStrPtr  *string
+	lastArr     *[4]byte
+	lastForm    *multipart.Form
+	lastFiles   []*multipart.FileHeader
+	lastBind    *fiber.Bind
+	lastSvc     *service
+	lastCustom  []byte
+	firstID     string
+	tokenCh     = make(chan string, 1)
 )
 
 type record struct {
 	body []byte
+}
+
+type entry struct {
+	name string
+}
+
+type holder struct {
+	v string
 }
 
 func storeBody(c fiber.Ctx) error {
@@ -58,6 +81,16 @@ func storeMapEntry(c fiber.Ctx) error {
 func appendToGlobal(c fiber.Ctx) error {
 	ids = append(ids, c.Params("id")) // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in package-level variable ids`
 	return c.Next()
+}
+
+func rangeOverQueries(c fiber.Ctx) error {
+	for k, v := range c.Queries() {
+		cache[k] = v // want `result of \(fiber\.Ctx\)\.Queries escapes the handler: stored in package-level variable cache`
+	}
+	for name := range c.GetReqHeaders() {
+		ids = append(ids, name) // want `result of \(fiber\.Ctx\)\.GetReqHeaders escapes the handler: stored in package-level variable ids`
+	}
+	return nil
 }
 
 func storeTupleHalf(c fiber.Ctx) error {
@@ -98,10 +131,65 @@ func storeMultipart(c fiber.Ctx) error {
 	lastForm = form // want `result of \(fiber\.Ctx\)\.MultipartForm escapes the handler: stored in package-level variable lastForm`
 	// mime/multipart parses names and values into memory of their own.
 	lastTok = form.Value["token"][0]
+	// Uploaded files live in temporary storage removed with the request.
+	lastFiles = form.File["upload"] // want `result of \(fiber\.Ctx\)\.MultipartForm escapes the handler: stored in package-level variable lastFiles`
 	file, err := c.FormFile("upload")
 	if err != nil {
 		return err
 	}
 	lastTok = file.Filename
 	return c.Next()
+}
+
+// appendPointer publishes request data through a pointer appended to a
+// package-level slice.
+func appendPointer(c fiber.Ctx) error {
+	entries = append(entries, &entry{name: c.Get("X-Name")}) // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in memory reachable from package-level variable entries`
+	h := &holder{}
+	h.v = c.Get("X-Value") // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in memory reachable from package-level variable holders`
+	holders = append(holders, h)
+	return nil
+}
+
+// throughLoadedPointer writes into the memory a package-level pointer refers
+// to, not into the variable itself.
+func throughLoadedPointer(c fiber.Ctx) error {
+	p := holderPtr
+	p.v = c.Get("X-Value") // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in memory reachable from package-level variable holderPtr`
+	return nil
+}
+
+func fieldAddressPublished(c fiber.Ctx) error {
+	var h holder
+	lastStrPtr = &h.v
+	h.v = c.Get("X-Value") // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in memory reachable from package-level variable lastStrPtr`
+	return nil
+}
+
+func arrayPointer(c fiber.Ctx) error {
+	lastArr = (*[4]byte)(c.Body()) // want `result of \(fiber\.Ctx\)\.Body escapes the handler: stored in package-level variable lastArr`
+	return nil
+}
+
+// publishMapFirst publishes the map before filling it: the leak is the
+// write, reported once.
+func publishMapFirst(c fiber.Ctx) error {
+	m := map[string]string{}
+	cache = m
+	m["id"] = c.Get("X-Id") // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in memory reachable from package-level variable cache`
+	return nil
+}
+
+func copyIntoGlobal(c fiber.Ctx) error {
+	copy(ids, strings.Split(c.Get("X-Ids"), ",")) // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in package-level variable ids`
+	return nil
+}
+
+// copyLocalThenFill copies its own slice into a package-level one before
+// filling the shared elements.
+func copyLocalThenFill(c fiber.Ctx) error {
+	local := []*holder{{}}
+	copy(holders, local)
+	local[0].v = c.Get("X-Value") // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in memory reachable from package-level variable holders`
+	return nil
 }

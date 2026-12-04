@@ -10,8 +10,6 @@ type myCtx struct {
 	fiber.Ctx
 }
 
-var lastCustom []byte
-
 func customCtxLeak(c *myCtx) error {
 	lastCustom = c.Body() // want `result of \(fiber\.Ctx\)\.Body escapes the handler: stored in package-level variable lastCustom`
 	return c.Next()
@@ -37,4 +35,18 @@ func (o *overridden) Body() []byte {
 func overriddenIsSafe(c *overridden) error {
 	lastCustom = c.Body()
 	return c.Next()
+}
+
+type service struct{ name string }
+
+// appCtx is a custom context carrying application state next to the request.
+type appCtx struct {
+	fiber.Ctx
+	svc *service
+}
+
+func (a *appCtx) handle() error {
+	lastSvc = a.svc
+	lastBody = a.Body() // want `result of \(fiber\.Ctx\)\.Body escapes the handler: stored in package-level variable lastBody`
+	return nil
 }

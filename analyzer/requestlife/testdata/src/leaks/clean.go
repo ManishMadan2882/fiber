@@ -59,8 +59,8 @@ func clonedIntoGoroutine(c fiber.Ctx) error {
 }
 
 func helperParamUntracked(b []byte) {
-	// A plain []byte parameter carries no provable provenance; passing
-	// request data here is the caller's leak to prove, not this store's.
+	// A plain []byte parameter of a top-level function carries no provable
+	// provenance: the analysis stays within one function and its literals.
 	lastBody = b
 }
 

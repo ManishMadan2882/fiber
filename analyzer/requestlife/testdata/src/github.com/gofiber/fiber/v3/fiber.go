@@ -10,6 +10,7 @@ package fiber
 
 import (
 	"bufio"
+	"context"
 	"mime/multipart"
 
 	"github.com/valyala/fasthttp"
@@ -21,10 +22,10 @@ type Ctx interface {
 	Abandon()
 	Authorization() (string, string)
 	BaseURL() string
+	Bind() *Bind
 	Body() []byte
 	BodyRaw() []byte
 	CookieNames() []string
-	Cookies(key string, defaultValue ...string) string
 	FormFile(key string) (*multipart.FileHeader, error)
 	FullURL() string
 	Get(key string, defaultValue ...string) string
@@ -41,7 +42,7 @@ type Ctx interface {
 	Request() *fasthttp.Request
 	RequestCtx() *fasthttp.RequestCtx
 	Response() *fasthttp.Response
-	Res() Res
+	ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc)
 	SendStreamWriter(streamWriter func(*bufio.Writer)) error
 	SendString(body string) error
 	ctxInternal()
@@ -77,11 +78,25 @@ func (s *State) Get(key string) (any, bool) {
 	return v, ok
 }
 
+type Bind struct {
+	ctx Ctx
+}
+
 type GenericType interface {
 	~string | ~[]byte | ~int
 }
 
 func Query[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	var v V
+	return v
+}
+
+func Params[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	var v V
+	return v
+}
+
+func GetReqHeader[V GenericType](c Ctx, key string, defaultValue ...V) V {
 	var v V
 	return v
 }

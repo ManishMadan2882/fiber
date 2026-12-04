@@ -38,6 +38,7 @@ func clientOwned() {
 
 var (
 	lastAny  any
+	lastStr  string
 	lastAddr net.Addr
 	lastSeen time.Time
 )
@@ -50,6 +51,11 @@ func detached(ctx *fasthttp.RequestCtx) {
 	lastSeen = ctx.Time()
 	lastBody, _ = ctx.Request.BodyGunzip()
 	lastBody = ctx.Request.Header.AppendBytes(nil)
+	lastStr = ctx.Request.String()
+}
+
+func uriPath(ctx *fasthttp.RequestCtx) {
+	lastBody = ctx.Request.URI().Path() // want `result of \(\*fasthttp\.URI\)\.Path escapes the handler: stored in package-level variable lastBody`
 }
 
 type aliasedCtx = fasthttp.RequestCtx
