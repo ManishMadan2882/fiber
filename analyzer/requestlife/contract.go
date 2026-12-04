@@ -180,7 +180,6 @@ var fasthttpDetached = map[string]bool{
 	"Done":                  true,
 	"LocalAddr":             true,
 	"LocalIP":               true,
-	"Logger":                true,
 	"RemoteAddr":            true,
 	"RemoteIP":              true,
 	"String":                true, //nolint:usestdlibvars // the String method name, not go/constant.Kind
@@ -197,14 +196,15 @@ var fasthttpDetached = map[string]bool{
 var substringFuncs = map[string]map[string]bool{
 	"bytes":          nameSet(reslicers),
 	"strings":        nameSet(reslicers, caseConverters, []string{"Replace", "ReplaceAll"}),
-	utilsPath:        nameSet(caseConverters, []string{"CutByte", "SplitHostPort", "Trim", "TrimLeft", "TrimRight", "TrimSpace", "UnsafeBytes", "UnsafeString"}),
+	utilsPath:        nameSet(caseConverters, []string{"CutByte", "SplitHostPort", "SplitTrimSeq", "Trim", "TrimLeft", "TrimRight", "TrimSpace", "UnsafeBytes", "UnsafeString"}),
 	utilsStringsPath: nameSet(caseConverters, []string{"UnsafeToLower", "UnsafeToUpper"}),
 }
 
 // reslicers are the trimming, cutting and splitting functions the strings
 // and bytes packages share.
 var reslicers = []string{
-	"Cut", "CutPrefix", "CutSuffix", "Fields", "FieldsFunc", "Split", "SplitAfter", "SplitAfterN", "SplitN",
+	"Cut", "CutPrefix", "CutSuffix", "Fields", "FieldsFunc", "FieldsFuncSeq", "FieldsSeq", "Lines",
+	"Split", "SplitAfter", "SplitAfterN", "SplitAfterSeq", "SplitN", "SplitSeq",
 	"Trim", "TrimFunc", "TrimLeft", "TrimLeftFunc", "TrimPrefix", "TrimRight", "TrimRightFunc", "TrimSpace", "TrimSuffix",
 }
 
@@ -446,9 +446,9 @@ func releaseCall(call *ssa.CallCommon) bool {
 	return releaseMethods[callee.Name()]
 }
 
-// stateSet reports whether call stores its value argument in the app-lifetime
-// fiber State, returning the ssa value that is retained.
-func stateSet(call *ssa.CallCommon) (ssa.Value, bool) {
+// stateSet reports whether call stores into the app-lifetime fiber State,
+// returning the key and value it retains.
+func stateSet(call *ssa.CallCommon) ([]ssa.Value, bool) {
 	callee := calledMethod(call)
 	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != fiberPath || callee.Name() != "Set" {
 		return nil, false
@@ -458,7 +458,7 @@ func stateSet(call *ssa.CallCommon) (ssa.Value, bool) {
 	}
 	// Static call to (*State).Set: args are receiver, key, value.
 	if len(call.Args) == 3 {
-		return call.Args[2], true
+		return call.Args[1:], true
 	}
 	return nil, false
 }
@@ -605,6 +605,18 @@ func aliasable(t types.Type) bool {
 	default:
 		return false
 	}
+}
+
+// isMultipart reports whether t is, or points to, a mime/multipart type.
+// fasthttp parses multipart forms with that package into Go-allocated
+// memory, so only the uploaded files' temporary storage goes with the
+// request, not the names and values read from the form.
+func isMultipart(t types.Type) bool {
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		named = pointee(t)
+	}
+	return named != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "mime/multipart"
 }
 
 func isTime(t types.Type) bool {

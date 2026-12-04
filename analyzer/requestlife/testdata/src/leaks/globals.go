@@ -3,6 +3,8 @@
 package leaks
 
 import (
+	"mime/multipart"
+
 	fiber "github.com/gofiber/fiber/v3"
 )
 
@@ -15,6 +17,7 @@ var (
 	registry struct{ body []byte }
 	ids      []string
 	saved    *record
+	lastForm *multipart.Form
 )
 
 type record struct {
@@ -92,6 +95,13 @@ func storeMultipart(c fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	lastTok = form.Value["token"][0] // want `result of \(fiber\.Ctx\)\.MultipartForm escapes the handler: stored in package-level variable lastTok`
+	lastForm = form // want `result of \(fiber\.Ctx\)\.MultipartForm escapes the handler: stored in package-level variable lastForm`
+	// mime/multipart parses names and values into memory of their own.
+	lastTok = form.Value["token"][0]
+	file, err := c.FormFile("upload")
+	if err != nil {
+		return err
+	}
+	lastTok = file.Filename
 	return c.Next()
 }

@@ -3,6 +3,7 @@ package requestlife
 import (
 	"go/token"
 	"go/types"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -123,7 +124,8 @@ type tracker struct {
 	val      map[ssa.Value]*source     // request-scoped values
 	cells    map[ssa.Value][]cellWrite // request-scoped data written into address-taken variables and containers
 	cellSeen map[cellKey]bool
-	link     map[ssa.Value]ssa.Value // free variable -> captured variable in the parent
+	link     map[ssa.Value]ssa.Value            // free variable -> captured variable in the parent
+	makers   map[*ssa.Function]*ssa.MakeClosure // closure -> the instruction creating it
 
 	locs      map[ssa.Value][]location
 	loadsAt   map[ssa.Value][]loadAt                        // loads by the root they read
@@ -147,6 +149,7 @@ func newTracker(c *contract, fn *ssa.Function) *tracker {
 		cellSeen:     make(map[cellKey]bool),
 		pos:          make(map[ssa.Instruction]int),
 		link:         make(map[ssa.Value]ssa.Value),
+		makers:       make(map[*ssa.Function]*ssa.MakeClosure),
 		locs:         make(map[ssa.Value][]location),
 		loadsAt:      make(map[ssa.Value][]loadAt),
 		kills:        make(map[ssa.Value]map[*ssa.BasicBlock][]overwrite),
@@ -185,6 +188,7 @@ func (tr *tracker) collect(fn *ssa.Function) {
 			tr.pos[instr] = i
 			if mc, ok := instr.(*ssa.MakeClosure); ok {
 				if closure, ok := mc.Fn.(*ssa.Function); ok {
+					tr.makers[closure] = mc
 					for i, binding := range mc.Bindings {
 						tr.link[closure.FreeVars[i]] = binding
 					}
@@ -305,6 +309,9 @@ func (tr *tracker) propagate(v ssa.Value) {
 // data is, but a context's own fields are only when they belong to the
 // request, see contract.requestField.
 func (tr *tracker) selectsRequest(v ssa.Value, field types.Type) bool {
+	if isMultipart(v.Type()) {
+		return false
+	}
 	return !tr.c.isCarrier(v.Type()) || tr.c.requestField(field)
 }
 
@@ -399,16 +406,14 @@ func (tr *tracker) visible(w cellWrite, instr ssa.Instruction, root ssa.Value) b
 		}
 		return tr.reaches(w, root, instr)
 	}
-	refs := root.Referrers()
-	if refs == nil {
-		return false
+	// instr runs in a closure nested in the variable's function; what it
+	// sees is decided where that function creates the outermost closure.
+	child := instr.Parent()
+	for child != nil && child.Parent() != w.store.Parent() {
+		child = child.Parent()
 	}
-	for _, ref := range *refs {
-		if mc, ok := ref.(*ssa.MakeClosure); ok && (tr.reaches(w, root, mc) || tr.reachable(mc, w.store)) {
-			return true
-		}
-	}
-	return false
+	mc := tr.makers[child]
+	return mc != nil && (tr.reaches(w, root, mc) || tr.reachable(mc, w.store))
 }
 
 // reaches reports whether the data w wrote can still be in place when instr
@@ -615,6 +620,45 @@ func (tr *tracker) taintOf(v ssa.Value) *source {
 	return tr.val[v]
 }
 
+// leaked returns the source of the request data v carries out of the
+// handler when v is stored or handed off. A container the function created
+// itself does not count: handing it off escapes the container, and each
+// write of request data into it is reported where it happens.
+func (tr *tracker) leaked(v ssa.Value) *source {
+	if ownContainer(v, make(map[ssa.Value]bool)) {
+		return nil
+	}
+	return tr.val[v]
+}
+
+func ownContainer(v ssa.Value, seen map[ssa.Value]bool) bool {
+	if seen[v] {
+		return true
+	}
+	seen[v] = true
+	switch x := v.(type) {
+	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice, *ssa.MakeChan:
+		return true
+	case *ssa.Slice:
+		return ownContainer(x.X, seen)
+	case *ssa.MakeInterface:
+		return ownContainer(x.X, seen)
+	case *ssa.ChangeInterface:
+		return ownContainer(x.X, seen)
+	case *ssa.ChangeType:
+		return ownContainer(x.X, seen)
+	case *ssa.Phi:
+		for _, edge := range x.Edges {
+			if !ownContainer(edge, seen) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 // bindingSource resolves taint for a binding of the closure mc, which is
 // either a value or the address of a captured variable.
 func (tr *tracker) bindingSource(mc *ssa.MakeClosure, b ssa.Value) *source {
@@ -640,7 +684,7 @@ func (tr *tracker) bindingSource(mc *ssa.MakeClosure, b ssa.Value) *source {
 // to goroutines, put in the app State or passed to post-handler callbacks.
 func (tr *tracker) seedEscapes() {
 	for _, fn := range tr.funcs {
-		if !tr.handles(fn) || tr.perRequest(fn.Parent()) {
+		if !tr.handles(fn) || tr.perRequest(fn.Parent()) || !tr.leaves(fn) {
 			continue
 		}
 		for _, fv := range fn.FreeVars {
@@ -690,6 +734,35 @@ func (tr *tracker) handles(fn *ssa.Function) bool {
 	return false
 }
 
+// leaves reports whether the closure fn is used other than by calling it in
+// place: passed on, returned or stored, as a handler being registered is.
+func (tr *tracker) leaves(fn *ssa.Function) bool {
+	mc := tr.makers[fn]
+	if mc == nil {
+		return false
+	}
+	refs := mc.Referrers()
+	if refs == nil {
+		return false
+	}
+	for _, ref := range *refs {
+		call, ok := ref.(ssa.CallInstruction)
+		if _, isGo := ref.(*ssa.Go); !ok || isGo {
+			return true
+		}
+		if call.Common().Value != mc || slices.Contains(call.Common().Args, ssa.Value(mc)) {
+			return true
+		}
+	}
+	return false
+}
+
+// seeded reports whether the tree has a context parameter, without which
+// it holds no request-scoped data to report.
+func (tr *tracker) seeded() bool {
+	return slices.ContainsFunc(tr.funcs, tr.handles)
+}
+
 // perRequest reports whether fn runs once per request: it handles one, or
 // is nested in a function that does. The variables of such a function die
 // with the request, whatever captures them.
@@ -703,8 +776,12 @@ func (tr *tracker) perRequest(fn *ssa.Function) bool {
 }
 
 func (tr *tracker) escapeCallSinks(call *ssa.CallCommon) bool {
-	if v, ok := stateSet(call); ok {
-		return tr.escape(v, &witness{kind: escapeState})
+	if args, ok := stateSet(call); ok {
+		changed := false
+		for _, v := range args {
+			changed = tr.escape(v, &witness{kind: escapeState}) || changed
+		}
+		return changed
 	}
 	if v, label, ok := tr.c.postHandlerCallback(call); ok {
 		return tr.escape(v, &witness{kind: escapeCallback, label: label})
@@ -759,6 +836,14 @@ func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 		tr.escape(x.X, w)
 	case *ssa.SliceToArrayPointer:
 		tr.escape(x.X, w)
+	case *ssa.FieldAddr, *ssa.IndexAddr:
+		// The address of a field or element publishes the variable or
+		// container it lies in.
+		for _, loc := range tr.locations(x) {
+			if _, ok := loc.root.(*ssa.Global); !ok {
+				tr.escapedRoots[loc.root] = w
+			}
+		}
 	case *ssa.Call:
 		// append stores its arguments in the slice it returns.
 		if builtin, ok := x.Call.Value.(*ssa.Builtin); ok && builtin.Name() == "append" {

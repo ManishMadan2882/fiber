@@ -73,3 +73,11 @@ func rawCallbacks(ctx *fasthttp.RequestCtx) {
 		_, _ = c.Write(ua)
 	})
 }
+
+var lastLogger fasthttp.Logger
+
+// keepLogger retains the request's logger, which prints the RequestCtx it
+// was obtained from.
+func keepLogger(ctx *fasthttp.RequestCtx) {
+	lastLogger = ctx.Logger() // want `result of \(\*fasthttp\.RequestCtx\)\.Logger escapes the handler: stored in package-level variable lastLogger`
+}

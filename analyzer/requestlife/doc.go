@@ -23,7 +23,7 @@
 //   - values passed to or captured by a goroutine, including captures by
 //     reference that are written after the goroutine starts
 //   - sends on channels reachable from package-level variables
-//   - values stored in the application State
+//   - keys and values stored in the application State
 //   - captures by SendStreamWriter and Hijack callbacks, which run after
 //     the handler returns
 //

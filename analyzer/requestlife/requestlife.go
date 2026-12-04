@@ -53,8 +53,8 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 	released := releasedFuncs(trees)
 	for _, tr := range trees {
-		if released[tr.funcs[0]] {
-			continue // so are all its closures
+		if released[tr.funcs[0]] || !tr.seeded() {
+			continue
 		}
 		tr.seedEscapes()
 		tr.seedTaint()
@@ -113,14 +113,14 @@ func report(tr *tracker, released map[*ssa.Function]bool) {
 		switch i := instr.(type) {
 		case *ssa.Store:
 			if !packsVarargs(i) {
-				r.store(i.Pos(), tr.taintOf(i.Val), tr.addrWitness(i.Addr))
+				r.store(i.Pos(), tr.leaked(i.Val), tr.addrWitness(i.Addr))
 			}
 		case *ssa.MapUpdate:
 			w := tr.containerWitness(i.Map)
-			r.store(i.Pos(), tr.taintOf(i.Key), w)
-			r.store(i.Pos(), tr.taintOf(i.Value), w)
+			r.store(i.Pos(), tr.leaked(i.Key), w)
+			r.store(i.Pos(), tr.leaked(i.Value), w)
 		case *ssa.Send:
-			r.send(i.Pos(), tr.taintOf(i.X), tr.containerWitness(i.Chan))
+			r.send(i.Pos(), tr.leaked(i.X), tr.containerWitness(i.Chan))
 		case *ssa.Go:
 			r.goroutine(i)
 		case ssa.CallInstruction:
@@ -178,7 +178,7 @@ func (r *reporter) send(pos token.Pos, src *source, w *witness) {
 func (r *reporter) goroutine(g *ssa.Go) {
 	call := g.Common()
 	for _, v := range goOperands(call) {
-		if src := r.tr.taintOf(v); src != nil {
+		if src := r.tr.leaked(v); src != nil {
 			r.emit(g.Pos(), src, "passed to a goroutine")
 		}
 	}
@@ -196,14 +196,23 @@ func (r *reporter) goroutine(g *ssa.Go) {
 	}
 }
 
-// callSinks reports request-scoped data handed to the retaining calls fiber
-// itself provides: State.Set stores for the lifetime of the app, and
-// SendStreamWriter and Hijack callbacks run after the handler returns.
+// callSinks reports request-scoped data copied into an escaped slice, and
+// data handed to the retaining calls fiber itself provides: State.Set stores
+// for the lifetime of the app, and SendStreamWriter and Hijack callbacks run
+// after the handler returns.
 func (r *reporter) callSinks(call ssa.CallInstruction) {
 	common := call.Common()
-	if v, ok := stateSet(common); ok {
-		if src := r.tr.taintOf(v); src != nil {
-			r.emit(call.Pos(), src, "stored in the application State")
+	if builtin, ok := common.Value.(*ssa.Builtin); ok {
+		if builtin.Name() == "copy" && refElements(common.Args[0].Type()) {
+			r.store(call.Pos(), r.tr.leaked(common.Args[1]), r.tr.containerWitness(common.Args[0]))
+		}
+		return
+	}
+	if args, ok := stateSet(common); ok {
+		for _, v := range args {
+			if src := r.tr.leaked(v); src != nil {
+				r.emit(call.Pos(), src, "stored in the application State")
+			}
 		}
 		return
 	}

@@ -31,6 +31,12 @@ func (ctx *RequestCtx) Time() time.Time { return time.Time{} }
 
 func (ctx *RequestCtx) SetBodyStreamWriter(sw StreamWriter) {}
 
+type Logger interface {
+	Printf(format string, args ...any)
+}
+
+func (ctx *RequestCtx) Logger() Logger { return nil }
+
 func (ctx *RequestCtx) Hijack(handler HijackHandler) {}
 
 type Request struct {
