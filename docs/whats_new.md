@@ -1497,6 +1497,17 @@ curl "http://localhost:3000/header"
 
 </details>
 
+## 🔍 Static analysis
+
+Fiber v3 ships `fiberlint`, a `go vet` tool backed by the `analyzer/requestlife` package. It reports request-scoped data — the `fiber.Ctx` itself and the values its zero-copy methods return — that provably escapes the handler: stores to package-level variables or the app [State](./api/state.md), hand-offs to goroutines, and captures by stream writers or hijack handlers that run after the handler returns. Each diagnostic points at the leak and carries a related note at the position the value was obtained.
+
+```bash
+go install github.com/gofiber/fiber/v3/cmd/fiberlint@latest
+go vet -vettool=$(which fiberlint) ./...
+```
+
+Only statically proven escape paths are reported, so a clean run stays clean as your code grows; see [Zero Allocation](./intro.md#zero-allocation) for the contract it enforces.
+
 ## 🛠️ Utils {#utils}
 
 Fiber v3 removes the built-in `utils` directory and now imports utility helpers from the separate [`github.com/gofiber/utils/v2`](https://github.com/gofiber/utils) module. See the [migration guide](#utils-migration) for detailed replacement steps and examples.

@@ -133,7 +133,7 @@ This simple server is easy to set up and run. It introduces the core concepts of
 
 ## Zero Allocation
 
-Fiber is optimized for **high-performance**, meaning values returned from **fiber.Ctx** are **not** immutable by default and **will** be reused across requests. As a rule of thumb, you **must** only use context values within the handler and **must not** keep any references. Once you return from the handler, any values obtained from the context will be reused in future requests. Visit our [documentation](https://docs.gofiber.io/#zero-allocation) to learn more.
+Fiber is optimized for **high-performance**, meaning values returned from **fiber.Ctx** are **not** immutable by default and **will** be reused across requests. As a rule of thumb, you **must** only use context values within the handler and **must not** keep any references. Once you return from the handler, any values obtained from the context will be reused in future requests. The `fiberlint` vet tool catches proven violations statically (`go vet -vettool=$(which fiberlint) ./...`). Visit our [documentation](https://docs.gofiber.io/#zero-allocation) to learn more.
 
 ## 🤖 Benchmarks
 
