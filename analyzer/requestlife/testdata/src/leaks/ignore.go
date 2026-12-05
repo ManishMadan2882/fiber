@@ -26,8 +26,23 @@ func ignoredFunction(c fiber.Ctx) error {
 }
 
 func ignoreNeedsReason(c fiber.Ctx) error {
-	// requestlife:ignore
+	held = c /* want `fiber\.Ctx escapes the handler: stored in package-level variable held` `requestlife:ignore needs a reason` */ // requestlife:ignore
+	return nil
+}
+
+func ignoredTrailing(c fiber.Ctx) error {
+	held = c // requestlife:ignore	a trailing marker covers its own line
 	held = c // want `fiber\.Ctx escapes the handler: stored in package-level variable held`
+	return nil
+}
+
+// ignoredTwice has a statement marker inside a function marker: the inner one
+// silences the leak, so the outer one is stale.
+//
+// requestlife:ignore the whole function // want `this requestlife:ignore marker silences nothing; delete it`
+func ignoredTwice(c fiber.Ctx) error {
+	// requestlife:ignore just this statement
+	held = c
 	return nil
 }
 

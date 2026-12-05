@@ -72,7 +72,7 @@ func (tr *tracker) sinks(instr ssa.Instruction) []sink {
 			return []sink{{val: i.Val, w: w, kind: sinkStore}}
 		}
 	case *ssa.MapUpdate:
-		if w := tr.containerWitness(i.Map); w != nil && tr.updatePublished(i, w) {
+		if w := tr.updateWitness(i); w != nil {
 			return []sink{{val: i.Key, w: w, kind: sinkStore}, {val: i.Value, w: w, kind: sinkStore}}
 		}
 	case *ssa.Send:
@@ -143,7 +143,7 @@ func (tr *tracker) findEscapes() {
 		}
 		for _, fv := range fn.FreeVars {
 			if alloc, ok := tr.canonical(fv).(*ssa.Alloc); ok {
-				tr.escapedRoots[alloc] = &witness{kind: escapeCaptured, name: alloc.Comment, owner: funcName(alloc.Parent())}
+				tr.escapedRoots[alloc] = []*witness{{kind: escapeCaptured, name: alloc.Comment, owner: funcName(alloc.Parent())}}
 			}
 		}
 	}
@@ -157,17 +157,16 @@ func (tr *tracker) findEscapes() {
 	}
 }
 
-// escape marks v as escaped and walks back to the variables and containers it
-// aliases, reporting whether v is new. Closure bindings are not followed: the
-// goroutine and callback reports cover them.
+// escape marks v as escaped at w.at and walks back to the variables and
+// containers it aliases, reporting whether that is new. Closure bindings are
+// not followed: the goroutine and callback reports cover them.
 func (tr *tracker) escape(v ssa.Value, w *witness) bool {
-	if _, ok := tr.escapedVals[v]; ok {
+	if !addWitness(tr.escapedVals, v, w) {
 		return false
 	}
-	tr.escapedVals[v] = w
 	switch x := v.(type) {
 	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice, *ssa.MakeChan, *ssa.FreeVar:
-		tr.escapedRoots[tr.canonical(x)] = w
+		addWitness(tr.escapedRoots, tr.canonical(x), w)
 	case *ssa.Phi:
 		for _, edge := range x.Edges {
 			tr.escape(edge, w)
@@ -175,7 +174,7 @@ func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 	case *ssa.FieldAddr, *ssa.IndexAddr:
 		for _, loc := range tr.locations(x) {
 			if _, ok := loc.root.(*ssa.Global); !ok {
-				tr.escapedRoots[loc.root] = w
+				addWitness(tr.escapedRoots, loc.root, w)
 			}
 		}
 	case *ssa.UnOp:
@@ -197,6 +196,18 @@ func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 	return true
 }
 
+// addWitness records w for v unless v already escaped at the same point or
+// from the start.
+func addWitness(m map[ssa.Value][]*witness, v ssa.Value, w *witness) bool {
+	for _, old := range m[v] {
+		if old.at == nil || old.at == w.at {
+			return false
+		}
+	}
+	m[v] = append(m[v], w)
+	return true
+}
+
 // escapeCopy escapes the values stored in a local variable when a copy of it
 // escapes.
 func (tr *tracker) escapeCopy(load *ssa.UnOp, w *witness) {
@@ -210,7 +221,7 @@ func (tr *tracker) escapeCopy(load *ssa.UnOp, w *witness) {
 					continue
 				}
 				write := cellWrite{path: at.path}
-				if definite(store, at) {
+				if tr.definite(store, at) {
 					write.store = store
 				}
 				if tr.visible(write, load, loc.root) {
@@ -225,39 +236,56 @@ func (tr *tracker) escapeCopy(load *ssa.UnOp, w *witness) {
 // A store into a variable published later must pass published.
 func (tr *tracker) addrWitness(addr ssa.Value, store *ssa.Store) *witness {
 	for _, loc := range tr.locations(addr) {
-		var w *witness
+		ws := tr.escapedRoots[loc.root]
 		if g, ok := loc.root.(*ssa.Global); ok {
-			w = &witness{kind: escapeGlobal, name: globalName(g, tr.c.pkg)}
-		} else if w, ok = tr.escapedRoots[loc.root]; !ok || store != nil && !tr.published(store, loc, w.at) {
-			continue
+			ws = []*witness{{kind: escapeGlobal, name: globalName(g, tr.c.pkg)}}
 		}
-		if loc.path == anyPath {
-			// A write through a pointer loaded from the variable.
-			w = w.reached()
+		for _, w := range ws {
+			if store != nil && !tr.published(store, loc, w.at) {
+				continue
+			}
+			if loc.path == anyPath {
+				// A write through a pointer loaded from the variable.
+				return w.reached()
+			}
+			return w
 		}
-		return w
 	}
 	return nil
 }
 
-// updatePublished reports whether the entry u writes is still in place when
-// the map is published, see published.
-func (tr *tracker) updatePublished(u *ssa.MapUpdate, w *witness) bool {
-	loc, ok := tr.updateLocation(u)
-	return !ok || tr.published(u, loc, w.at)
+// updateWitness returns why the entry u writes outlives the handler, or nil.
+// An update of a constant key must pass published.
+func (tr *tracker) updateWitness(u *ssa.MapUpdate) *witness {
+	loc, constant := tr.updateLocation(u)
+	for _, w := range tr.containerWitnesses(u.Map) {
+		if !constant || tr.published(u, loc, w.at) {
+			return w
+		}
+	}
+	return nil
 }
 
 // containerWitness returns why the contents of a container outlive the
 // handler, or nil.
 func (tr *tracker) containerWitness(v ssa.Value) *witness {
-	if w, ok := tr.escapedVals[v]; ok {
-		return w
+	if ws := tr.containerWitnesses(v); len(ws) > 0 {
+		return ws[0]
 	}
-	if w, ok := tr.escapedRoots[tr.canonical(v)]; ok {
-		return w
+	return nil
+}
+
+func (tr *tracker) containerWitnesses(v ssa.Value) []*witness {
+	if ws := tr.escapedVals[v]; len(ws) > 0 {
+		return ws
+	}
+	if ws := tr.escapedRoots[tr.canonical(v)]; len(ws) > 0 {
+		return ws
 	}
 	if load, ok := v.(*ssa.UnOp); ok && load.Op == token.MUL {
-		return tr.addrWitness(load.X, nil)
+		if w := tr.addrWitness(load.X, nil); w != nil {
+			return []*witness{w}
+		}
 	}
 	return nil
 }

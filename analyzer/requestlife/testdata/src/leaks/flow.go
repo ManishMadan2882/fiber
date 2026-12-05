@@ -4,6 +4,7 @@ package leaks
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 
 	fiber "github.com/gofiber/fiber/v3"
@@ -155,6 +156,7 @@ var (
 	pair     [2]string
 	labels   map[string]string
 	accounts []user
+	labelSet []map[string]string
 )
 
 // elementsClonedFirst copies each element at a constant index or key before
@@ -196,5 +198,66 @@ func elementsLeftInPlace(c fiber.Ctx, i int) error {
 	l := map[string]string{"k": c.Params("d")} // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable labels`
 	l["j"] = strings.Clone(l["k"])
 	labels = l
+	return nil
+}
+
+// elementsPublishedTwice publishes the container once before the copy, inside
+// another container, and once after it.
+func elementsPublishedTwice(c fiber.Ctx) error {
+	s := make([]string, 1)
+	s[0] = c.Params("a") // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable names`
+	t := make([]string, 1)
+	copy(t, s)
+	s[0] = strings.Clone(s[0])
+	names = s
+	names = t
+	m := map[string]string{"k": c.Params("b")} // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable labels`
+	ms := []map[string]string{m}
+	m["k"] = strings.Clone(m["k"])
+	labels = m
+	labelSet = ms
+	var u user
+	u.name = c.Params("c") // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable users`
+	us := []*user{&u}
+	u.name = strings.Clone(u.name)
+	lastUser = &u
+	users = us
+	return nil
+}
+
+// elementsMoved hands the container to calls that can move its elements, so
+// a copy at one index does not clear it.
+func elementsMoved(c fiber.Ctx) error {
+	s := make([]string, 2)
+	s[1] = c.Params("a") // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable names`
+	copy(s, s[1:])
+	s[1] = ""
+	names = s
+	r := []string{"", c.Params("b")} // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable names`
+	slices.Reverse(r)
+	r[0] = ""
+	names = r
+	return nil
+}
+
+// elementsInLoop makes a new container on every iteration and keeps the last.
+func elementsInLoop(c fiber.Ctx) error {
+	var keep []string
+	for done := false; !done; done = true {
+		s := make([]string, 1)
+		s[0] = ""
+		s[0] = c.Params("a") // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable names`
+		keep = s
+	}
+	names = keep // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in package-level variable names`
+	return nil
+}
+
+// elementsResliced copies through a reslice that starts at index zero.
+func elementsResliced(c fiber.Ctx) error {
+	s := []string{c.Params("a")}
+	t := s[0:]
+	t[0] = strings.Clone(t[0])
+	names = s
 	return nil
 }

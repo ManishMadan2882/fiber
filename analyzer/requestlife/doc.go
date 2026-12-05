@@ -87,14 +87,16 @@
 //
 // Code that keeps request data on purpose, such as a test that waits on the
 // handler before it reads what the handler kept, takes a marker with the
-// reason on the line above the statement:
+// reason at the end of the statement or on the line above it:
 //
 //	// requestlife:ignore the handler blocks until the test has read c
 //	ctxCh <- c
 //
-// A marker in the doc comment of a function covers the whole function. The
-// reason is required, and a marker that silences nothing is reported, so it
-// goes away with the code it excused.
+// A marker covers the whole statement, blocks included, and one in the doc
+// comment of a function covers the function. A closure run by a goroutine is
+// reported at the go statement, so its marker goes there. The reason is
+// required, and a marker that silences nothing is reported, so it goes away
+// with the code it excused.
 //
 // # Usage
 //

@@ -65,7 +65,7 @@ func (tr *tracker) taintCells(addr ssa.Value, suffix string, store *ssa.Store, s
 		}
 		loc.path = joinPath(loc.path, suffix)
 		w := cellWrite{src: src, path: loc.path}
-		if store != nil && len(locs) == 1 && definite(store, loc) {
+		if store != nil && len(locs) == 1 && tr.definite(store, loc) {
 			w.store = store
 		}
 		key := cellKey{root: loc.root, store: w.store, path: w.path}
@@ -168,11 +168,67 @@ func (tr *tracker) fieldObserved(v ssa.Value, field int) bool {
 
 // definite reports whether write replaces everything at loc: a direct write
 // to a local variable, or to a constant index or key of a slice or map, in
-// the function creating it.
-func definite(write ssa.Instruction, loc location) bool {
+// the function creating it. A container that reaches a call or a closure may
+// have its elements moved, so writes to them are never definite.
+func (tr *tracker) definite(write ssa.Instruction, loc location) bool {
 	created := creation(loc.root)
-	return created != nil && write.Parent() == created.Parent() && loc.path != anyPath &&
-		!strings.Contains(loc.path, anyIndex+"/")
+	if created == nil || write.Parent() != created.Parent() || loc.path == anyPath ||
+		strings.Contains(loc.path, anyIndex+"/") {
+		return false
+	}
+	return !strings.ContainsAny(loc.path, "[{") || !tr.shared(loc.root)
+}
+
+// shared reports whether root, or an address into it, is used other than by
+// indexing, loading, storing to it and publishing it in a package-level
+// variable.
+func (tr *tracker) shared(root ssa.Value) bool {
+	if shared, ok := tr.sharedRoots[root]; ok {
+		return shared
+	}
+	tr.sharedRoots[root] = true
+	seen := make(map[ssa.Value]bool)
+	var uses func(v ssa.Value) bool
+	uses = func(v ssa.Value) bool {
+		if seen[v] || v.Referrers() == nil {
+			return false
+		}
+		seen[v] = true
+		for _, instr := range *v.Referrers() {
+			switch r := instr.(type) {
+			case *ssa.Index, *ssa.Lookup, *ssa.Range, *ssa.UnOp, *ssa.BinOp, *ssa.DebugRef:
+			case *ssa.IndexAddr, *ssa.FieldAddr, *ssa.Slice, *ssa.SliceToArrayPointer, *ssa.ChangeType,
+				*ssa.MakeInterface, *ssa.ChangeInterface, *ssa.Phi:
+				if derived, ok := instr.(ssa.Value); ok && uses(derived) {
+					return true
+				}
+			case *ssa.MapUpdate:
+				if r.Map != v {
+					return true
+				}
+			case *ssa.Store:
+				if r.Val == v && slices.ContainsFunc(tr.locations(r.Addr), local) {
+					return true
+				}
+			case *ssa.Call:
+				builtin, ok := r.Call.Value.(*ssa.Builtin)
+				if !ok || builtin.Name() != "len" && builtin.Name() != "cap" {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+		return false
+	}
+	shared := uses(root)
+	tr.sharedRoots[root] = shared
+	return shared
+}
+
+func local(loc location) bool {
+	_, global := loc.root.(*ssa.Global)
+	return !global
 }
 
 // creation returns the instruction creating root when it is a local variable
@@ -315,7 +371,7 @@ type enteredKey struct {
 // when the variable is published at at, or written after it. A nil at means
 // published from the start.
 func (tr *tracker) published(store ssa.Instruction, loc location, at ssa.Instruction) bool {
-	if at == nil || !definite(store, loc) {
+	if at == nil || !tr.definite(store, loc) {
 		return true
 	}
 	if tr.runsAfter(at, store, loc.root) {
@@ -388,7 +444,7 @@ func (tr *tracker) overwrites(root ssa.Value) map[*ssa.BasicBlock][]overwrite {
 				}
 			default:
 			}
-			if len(locs) == 1 && locs[0].root == root && definite(instr, locs[0]) {
+			if len(locs) == 1 && locs[0].root == root && tr.definite(instr, locs[0]) {
 				out[b] = append(out[b], overwrite{pos: i, path: locs[0].path})
 			}
 		}

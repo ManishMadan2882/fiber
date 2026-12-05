@@ -29,9 +29,10 @@ type tracker struct {
 	live     map[cellKey]map[*ssa.BasicBlock]bool          // blocks a write is live into
 
 	enteredFrom map[enteredKey]map[*ssa.BasicBlock]int // runsAfter memo
+	sharedRoots map[ssa.Value]bool                     // shared memo
 
-	escapedRoots map[ssa.Value]*witness // variables and containers that outlive the handler
-	escapedVals  map[ssa.Value]*witness // escaped values with no creating instruction in view
+	escapedRoots map[ssa.Value][]*witness // variables and containers that outlive the handler, by publication point
+	escapedVals  map[ssa.Value][]*witness // escaped values, by publication point
 
 	funcs  []*ssa.Function // the top-level function first, then its literals
 	instrs []ssa.Instruction
@@ -51,10 +52,11 @@ func newTracker(c *contract, fn *ssa.Function) *tracker {
 		loadsAt:      make(map[ssa.Value][]loadAt),
 		storesAt:     make(map[ssa.Value][]*ssa.Store),
 		enteredFrom:  make(map[enteredKey]map[*ssa.BasicBlock]int),
+		sharedRoots:  make(map[ssa.Value]bool),
 		kills:        make(map[ssa.Value]map[*ssa.BasicBlock][]overwrite),
 		live:         make(map[cellKey]map[*ssa.BasicBlock]bool),
-		escapedRoots: make(map[ssa.Value]*witness),
-		escapedVals:  make(map[ssa.Value]*witness),
+		escapedRoots: make(map[ssa.Value][]*witness),
+		escapedVals:  make(map[ssa.Value][]*witness),
 	}
 	tr.collect(fn)
 	return tr
@@ -239,7 +241,7 @@ func (tr *tracker) locations(addr ssa.Value) []location {
 		case *ssa.IndexAddr:
 			walk(x.X, joinPath(indexStep(x.Index), path))
 		case *ssa.Slice:
-			if x.Low != nil {
+			if low, ok := x.Low.(*ssa.Const); x.Low != nil && (!ok || low.Int64() != 0) {
 				// Indices into the slice are shifted from those of x.
 				if step, rest, ok := strings.Cut(path, "/"); ok && strings.HasPrefix(step, "[") {
 					path = anyIndex + "/" + rest
