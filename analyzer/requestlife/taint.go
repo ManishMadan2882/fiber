@@ -8,12 +8,11 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// source records where request-scoped data entered the function, for the
-// diagnostic and its related information entry.
+// source records where request data entered, for the diagnostic.
 type source struct {
 	label   string
 	pos     token.Pos
-	derived bool // method result (true) or a carrier value such as fiber.Ctx itself
+	derived bool // a method result rather than the context itself
 }
 
 func (s *source) subject() string {
@@ -23,10 +22,7 @@ func (s *source) subject() string {
 	return s.label
 }
 
-// findTaint marks every parameter of a context type — the handler's own
-// context, or the receiver of a custom context method — and propagates until
-// fixpoint. Request-scoped data is whatever is reachable from those: a
-// context the code constructed itself, as tests do, manages its own lifetime.
+// findTaint seeds every context parameter and propagates to a fixpoint.
 func (tr *tracker) findTaint() {
 	for _, fn := range tr.funcs {
 		for _, p := range fn.Params {
@@ -50,11 +46,8 @@ func (tr *tracker) taint(v ssa.Value, src *source) {
 	tr.work = append(tr.work, v)
 }
 
-// taintable keeps taint on values that can reference request memory. Errors
-// are exempt even though they are interfaces: the error result next to a
-// request-scoped one carries nothing worth tracking, and flagging a stored
-// error would be noise. So are the cancel functions of a context derived
-// from the Ctx, which never links itself into the Ctx it wraps.
+// taintable reports whether taint is kept on a value of type t. Errors and
+// the cancel functions of derived contexts are exempt.
 func taintable(t types.Type) bool {
 	return !types.Identical(t, errorType) && !isNamed(t, "context", "CancelFunc") &&
 		!isNamed(t, "context", "CancelCauseFunc") && aliasable(t)
@@ -62,10 +55,8 @@ func taintable(t types.Type) bool {
 
 var errorType = types.Universe.Lookup("error").Type()
 
-// propagate taints the values derived from v. Operations that copy the bytes
-// out of request memory — string/[]byte conversions, string concatenation,
-// calls to functions such as strings.Clone — deliberately stop the taint,
-// which is what makes a reported path a proven one.
+// propagate taints the values derived from v. Copies such as conversions,
+// concatenation and strings.Clone end the taint.
 func (tr *tracker) propagate(v ssa.Value) {
 	refs := v.Referrers()
 	if refs == nil {
@@ -77,9 +68,6 @@ func (tr *tracker) propagate(v ssa.Value) {
 		case *ssa.Phi, *ssa.MakeInterface, *ssa.ChangeInterface, *ssa.ChangeType, *ssa.Range,
 			*ssa.Extract, *ssa.Slice, *ssa.SliceToArrayPointer, *ssa.TypeAssert, *ssa.Index,
 			*ssa.IndexAddr, *ssa.Next:
-			// The instruction's value aliases v: its only other operands
-			// (slice bounds, array indices) are integers, which taint never
-			// reaches.
 			if result, ok := instr.(ssa.Value); ok {
 				tr.taint(result, src)
 			}
@@ -93,15 +81,10 @@ func (tr *tracker) propagate(v ssa.Value) {
 			}
 		case *ssa.Lookup:
 			if r.X == v {
-				// A tainted map yields tainted values; a tainted key does
-				// not taint what it looks up.
 				tr.taint(r, src)
 			}
 		case *ssa.UnOp:
 			if r.Op == token.MUL || r.Op == token.ARROW {
-				// Loading through a pointer into request-scoped data, or
-				// receiving from a channel that carries request-scoped
-				// values.
 				tr.taint(r, src)
 			}
 		case *ssa.MakeClosure:
@@ -130,11 +113,8 @@ func (tr *tracker) propagate(v ssa.Value) {
 	}
 }
 
-// selectsRequest reports whether selecting a field of type field from the
-// request-scoped value v yields request-scoped data. Every field of request
-// data does, with two exceptions: a context's own fields only when they
-// belong to the request (see contract.requestField), and a multipart form's
-// fields only when they lead to uploaded files (see holdsFiles).
+// selectsRequest reports whether a field of type field selected from v is
+// request data, see requestField and holdsFiles.
 func (tr *tracker) selectsRequest(v ssa.Value, field types.Type) bool {
 	if inPackage(namedType(v.Type()), "mime/multipart") {
 		return holdsFiles(field)
@@ -142,8 +122,7 @@ func (tr *tracker) selectsRequest(v ssa.Value, field types.Type) bool {
 	return !tr.c.isCarrier(v.Type()) || tr.c.requestField(field)
 }
 
-// taintClosure taints a closure one of whose bindings is request-scoped, and
-// the matching free variable so the taint is visible inside the closure body.
+// taintClosure taints mc and the free variable bound to bound.
 func (tr *tracker) taintClosure(mc *ssa.MakeClosure, bound ssa.Value, src *source) {
 	tr.taint(mc, src)
 	fn, ok := mc.Fn.(*ssa.Function)
@@ -157,9 +136,7 @@ func (tr *tracker) taintClosure(mc *ssa.MakeClosure, bound ssa.Value, src *sourc
 	}
 }
 
-// taintSelect follows v through the cases of a select statement: sending it
-// stores it in the channel, and receiving from it when it is a channel yields
-// request data in the result component of that case.
+// taintSelect follows v through the send and receive cases of sel.
 func (tr *tracker) taintSelect(sel *ssa.Select, v ssa.Value, src *source) {
 	recv := 0
 	for _, st := range sel.States {
@@ -183,9 +160,7 @@ func (tr *tracker) taintSelect(sel *ssa.Select, v ssa.Value, src *source) {
 	}
 }
 
-// taintContainer marks a map, slice or channel as holding request-scoped
-// data. When the container was read from a variable, the variable is tainted
-// too, so other reads of it see the taint.
+// taintContainer taints a container and the variable it was loaded from.
 func (tr *tracker) taintContainer(v ssa.Value, src *source) {
 	tr.taint(v, src)
 	if load, ok := v.(*ssa.UnOp); ok && load.Op == token.MUL {
@@ -193,14 +168,8 @@ func (tr *tracker) taintContainer(v ssa.Value, src *source) {
 	}
 }
 
-// taintCall follows request-scoped data through a call: accessors invoked on
-// a request-scoped context or fasthttp object return request memory, binders
-// write it into their argument, functions that alias their first argument
-// return a view of it, an iterator over request data yields request data, a
-// call handing back a context type for a request-scoped value — c.Req(),
-// app.AcquireCtx(fctx) — keeps it request-scoped, a function literal of the
-// tree receives it in its parameter, and append, copy and maps.Copy move
-// references between containers.
+// taintCall follows v through a call into its result, a bound destination,
+// a copied container or a callee in the tree.
 func (tr *tracker) taintCall(call *ssa.Call, v ssa.Value, src *source) {
 	common := call.Common()
 	if recv, label, ok := tr.c.requestScopedCall(common); ok && recv == v {
@@ -226,8 +195,7 @@ func (tr *tracker) taintCall(call *ssa.Call, v ssa.Value, src *source) {
 		return
 	}
 	if common.Value == v && isIterator(v.Type()) {
-		// A range-over-func loop calls the iterator with the loop body as
-		// its yield function, whose parameters receive the elements.
+		// The body of a range-over-func loop is the yield function.
 		tr.taintYield(common, src)
 		return
 	}
@@ -271,10 +239,8 @@ func isIterator(t types.Type) bool {
 	return ok && yield.Results().Len() == 1 && types.Identical(yield.Results().At(0).Type(), types.Typ[types.Bool])
 }
 
-// taintBuiltin handles append, which may alias its first argument and
-// stores reference-typed elements in the result; both keep the data
-// request-scoped. Appending plain bytes copies them out of request memory
-// and is a sanitizer.
+// taintBuiltin taints the result of append when it aliases v or holds
+// references.
 func (tr *tracker) taintBuiltin(call *ssa.Call, v ssa.Value, src *source) {
 	builtin, ok := call.Call.Value.(*ssa.Builtin)
 	if ok && builtin.Name() == "append" && (call.Call.Args[0] == v || holdsReferences(call.Type())) {
@@ -282,8 +248,7 @@ func (tr *tracker) taintBuiltin(call *ssa.Call, v ssa.Value, src *source) {
 	}
 }
 
-// taintBound records request data a binder decoded into the variable out
-// points to. The argument is usually boxed in an interface on the way.
+// taintBound taints the variable a binder decodes into.
 func (tr *tracker) taintBound(out ssa.Value, src *source) {
 	for operand := aliasOf(out); operand != nil; operand = aliasOf(out) {
 		out = operand
@@ -293,10 +258,8 @@ func (tr *tracker) taintBound(out ssa.Value, src *source) {
 	}
 }
 
-// leaked returns the source of the request data v carries out of the
-// handler when v is stored or handed off. A container the function created
-// itself does not count: handing it off escapes the container, and each
-// write of request data into it is reported where it happens.
+// leaked returns the source of request data v carries, or nil. A container
+// the function created is reported at each write into it instead.
 func (tr *tracker) leaked(v ssa.Value) *source {
 	if ownContainer(v, make(map[ssa.Value]bool)) {
 		return nil

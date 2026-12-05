@@ -9,10 +9,8 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// cellWrite records request-scoped data written into a location. store is
-// set for a definite write — one that replaces everything at path, see
-// definite — which later definite writes overwrite in turn; other writes are
-// visible everywhere.
+// cellWrite is request data written at path in a root. store is set only
+// for a definite write, which a later definite write kills.
 type cellWrite struct {
 	store *ssa.Store
 	src   *source
@@ -36,8 +34,7 @@ type overwrite struct {
 	pos  int
 }
 
-// indexAccesses records the loads and stores of each root, which both
-// passes look up by root.
+// indexAccesses indexes loads and stores by root.
 func (tr *tracker) indexAccesses() {
 	for _, instr := range tr.instrs {
 		switch i := instr.(type) {
@@ -57,11 +54,8 @@ func (tr *tracker) indexAccesses() {
 	}
 }
 
-// taintCells records request-scoped data written through addr, at suffix
-// below the locations addr resolves to, and taints every load that can
-// observe the write, in this function and in closures sharing the variable.
-// store is the writing instruction, or nil for writes into a container read
-// from the variable.
+// taintCells records request data written through addr and taints the loads
+// and closures that can observe it. store is nil for writes into a container.
 func (tr *tracker) taintCells(addr ssa.Value, suffix string, store *ssa.Store, src *source) {
 	locs := tr.locations(addr)
 	for _, loc := range locs {
@@ -84,8 +78,7 @@ func (tr *tracker) taintCells(addr ssa.Value, suffix string, store *ssa.Store, s
 				continue
 			}
 			if _, done := tr.val[at.load]; done {
-				// Already request-scoped: what it copies or selects may
-				// have grown.
+				// Already tainted, but more of its fields may be now.
 				tr.followLoad(at.load, src)
 			} else {
 				tr.taint(at.load, src)
@@ -101,8 +94,7 @@ func (tr *tracker) taintCells(addr ssa.Value, suffix string, store *ssa.Store, s
 					tr.taint(r, src)
 				}
 			case *ssa.Slice:
-				// A slice over the tainted cell carries its contents:
-				// this is how variadic arguments are packed.
+				// Variadic arguments are packed this way.
 				tr.taint(r, src)
 			default:
 			}
@@ -110,8 +102,7 @@ func (tr *tracker) taintCells(addr ssa.Value, suffix string, store *ssa.Store, s
 	}
 }
 
-// followLoad propagates a request-scoped load into the field selections and
-// whole-value copies that depend on which of its fields hold request data.
+// followLoad propagates a load again once more of its fields hold request data.
 func (tr *tracker) followLoad(load *ssa.UnOp, src *source) {
 	for _, instr := range *load.Referrers() {
 		switch r := instr.(type) {
@@ -128,11 +119,8 @@ func (tr *tracker) followLoad(load *ssa.UnOp, src *source) {
 	}
 }
 
-// copyCells handles a store of a whole value loaded from another variable,
-// which is also how go/ssa moves a composite literal into its variable: the
-// request data written into the source's fields is written into the same
-// fields of the destination, so the copy stays field-sensitive. It reports
-// false when the loaded value carries request data from elsewhere.
+// copyCells copies the writes recorded for the variable load reads into the
+// store's destination, field by field. It reports whether it copied any.
 func (tr *tracker) copyCells(store *ssa.Store, load *ssa.UnOp) bool {
 	locs := tr.locations(load.X)
 	for _, loc := range locs {
@@ -157,10 +145,7 @@ func (tr *tracker) copyCells(store *ssa.Store, load *ssa.UnOp) bool {
 	return copied
 }
 
-// fieldObserved reports whether selecting field from the value v reads
-// request data. For a value loaded from a variable whose fields are tracked,
-// only a field some visible write reached does; any other value is treated
-// as request data throughout.
+// fieldObserved reports whether selecting field from v can read request data.
 func (tr *tracker) fieldObserved(v ssa.Value, field int) bool {
 	load, ok := v.(*ssa.UnOp)
 	if !ok || load.Op != token.MUL {
@@ -180,19 +165,14 @@ func (tr *tracker) fieldObserved(v ssa.Value, field int) bool {
 	return false
 }
 
-// definite reports whether store, writing to loc, replaces everything at
-// loc: a store to a local variable or one of its fields, in the variable's
-// own function. Element writes and writes through pointers may hit any of
-// several locations, so they never replace one.
+// definite reports whether store replaces everything at loc: a direct write
+// to a local variable in its own function.
 func definite(store *ssa.Store, loc location) bool {
 	alloc, ok := loc.root.(*ssa.Alloc)
 	return ok && store.Parent() == alloc.Parent() && loc.path != anyPath && !strings.Contains(loc.path, "[]")
 }
 
-// visible reports whether instr, which reads root or captures it, can
-// observe the write w. A definite write is visible in its own function while
-// no later definite write covers it; code in a closure sees what the closure
-// observes, see captures.
+// visible reports whether instr, which reads or captures root, can observe w.
 func (tr *tracker) visible(w cellWrite, instr ssa.Instruction, root ssa.Value) bool {
 	if w.store == nil {
 		return true
@@ -204,8 +184,7 @@ func (tr *tracker) visible(w cellWrite, instr ssa.Instruction, root ssa.Value) b
 	if instr.Parent() == fn {
 		return tr.reaches(w, root, instr)
 	}
-	// instr runs in a closure nested in the variable's function: what it
-	// sees is decided by the outermost closure that function creates.
+	// Decided by the outermost closure the variable's function creates.
 	child := instr.Parent()
 	for child != nil && child.Parent() != fn {
 		child = child.Parent()
@@ -214,11 +193,9 @@ func (tr *tracker) visible(w cellWrite, instr ssa.Instruction, root ssa.Value) b
 	return mc != nil && tr.captures(w, root, mc)
 }
 
-// captures reports whether the closure mc can observe the definite write w.
-// A closure called in place sees what reaches its calls. Any other closure
-// may run at any later point: it sees what reaches its creation, and what is
-// written after it while the variable is still the same one — a loop that
-// runs the variable's declaration again creates a fresh variable.
+// captures reports whether the closure mc can observe w: at its calls when it
+// is called in place, otherwise at its creation or any later point before the
+// variable is created again.
 func (tr *tracker) captures(w cellWrite, root ssa.Value, mc *ssa.MakeClosure) bool {
 	if calls := calledInPlace(mc); calls != nil {
 		return slices.ContainsFunc(calls, func(call *ssa.Call) bool { return tr.reaches(w, root, call) })
@@ -226,9 +203,7 @@ func (tr *tracker) captures(w cellWrite, root ssa.Value, mc *ssa.MakeClosure) bo
 	return tr.reaches(w, root, mc) || tr.runsAfter(mc, w.store, root)
 }
 
-// reaches reports whether the data w wrote can still be in place when instr
-// executes: some path leads from the write to instr without a definite write
-// covering it.
+// reaches reports whether w can still be in place when instr runs.
 func (tr *tracker) reaches(w cellWrite, root ssa.Value, instr ssa.Instruction) bool {
 	b := instr.Block()
 	from := 0
@@ -242,8 +217,7 @@ func (tr *tracker) reaches(w cellWrite, root ssa.Value, instr ssa.Instruction) b
 	return tr.firstKill(root, b, from, w.path) >= tr.pos[instr]
 }
 
-// liveBlocks returns the blocks the data w wrote may still be in place at
-// entry to.
+// liveBlocks returns the blocks w can be live into.
 func (tr *tracker) liveBlocks(w cellWrite, root ssa.Value) map[*ssa.BasicBlock]bool {
 	key := cellKey{root: root, store: w.store, path: w.path}
 	if live, ok := tr.live[key]; ok {
@@ -284,9 +258,8 @@ func (tr *tracker) runsAfter(from, to ssa.Instruction, root ssa.Value) bool {
 	return ok && tr.pos[to] < limit
 }
 
-// entered returns the blocks control can enter after leaving b without
-// running alloc, each with the position execution reaches in it: alloc's,
-// or the end of the block.
+// entered returns the blocks reachable from b before alloc runs again, each
+// with the position execution reaches in it.
 func (tr *tracker) entered(b *ssa.BasicBlock, alloc *ssa.Alloc) map[*ssa.BasicBlock]int {
 	key := enteredKey{block: b, alloc: alloc}
 	if limits, ok := tr.enteredFrom[key]; ok {
@@ -310,11 +283,9 @@ type enteredKey struct {
 	alloc *ssa.Alloc
 }
 
-// published reports whether the request data store writes into loc is in
-// place when the variable is published at the instruction at, or is written
-// after it: a copy assigned over it before the variable escapes means the
-// data never leaves the handler. A nil at stands for a variable that
-// outlives the handler from the start.
+// published reports whether the data store writes into loc is still in place
+// when the variable is published at at, or written after it. A nil at means
+// published from the start.
 func (tr *tracker) published(store *ssa.Store, loc location, at ssa.Instruction) bool {
 	if at == nil || !definite(store, loc) {
 		return true
@@ -322,8 +293,7 @@ func (tr *tracker) published(store *ssa.Store, loc location, at ssa.Instruction)
 	if tr.runsAfter(at, store, loc.root) {
 		return true
 	}
-	// What the taint pass recorded for the store takes precedence: a whole
-	// value copied in is only as request-scoped as the fields it carried.
+	// A copied value is only as request-scoped as the fields it carried.
 	writes := []cellWrite{{store: store, path: loc.path}}
 	var recorded []cellWrite
 	for _, w := range tr.cells[loc.root] {
@@ -337,9 +307,8 @@ func (tr *tracker) published(store *ssa.Store, loc location, at ssa.Instruction)
 	return slices.ContainsFunc(writes, func(w cellWrite) bool { return tr.visible(w, at, loc.root) })
 }
 
-// forEachSuccessor visits the blocks reachable from b — b itself only when a
-// loop leads back to it — and descends into the successors of a block while
-// visit returns true.
+// forEachSuccessor walks the blocks reachable from b, descending while visit
+// returns true.
 func forEachSuccessor(b *ssa.BasicBlock, visit func(*ssa.BasicBlock) bool) {
 	seen := make(map[*ssa.BasicBlock]bool)
 	stack := slices.Clone(b.Succs)
@@ -372,8 +341,7 @@ func (tr *tracker) firstKill(root ssa.Value, b *ssa.BasicBlock, from int, path s
 	return len(b.Instrs)
 }
 
-// overwrites collects the definite writes to root, block by block in
-// instruction order.
+// overwrites collects the definite writes to root per block, in order.
 func (tr *tracker) overwrites(root ssa.Value) map[*ssa.BasicBlock][]overwrite {
 	out := make(map[*ssa.BasicBlock][]overwrite)
 	alloc, ok := root.(*ssa.Alloc)
@@ -395,8 +363,7 @@ func (tr *tracker) overwrites(root ssa.Value) map[*ssa.BasicBlock][]overwrite {
 }
 
 // closureSource returns the source of request data the function value v
-// carries: v itself, or a variable a closure binds whose request data the
-// closure can read.
+// carries, directly or through a captured variable.
 func (tr *tracker) closureSource(v ssa.Value) *source {
 	if src := tr.val[v]; src != nil {
 		return src
@@ -413,8 +380,6 @@ func (tr *tracker) closureSource(v ssa.Value) *source {
 	return nil
 }
 
-// bindingSource resolves taint for a binding of the closure mc, which is
-// either a value or the address of a captured variable.
 func (tr *tracker) bindingSource(mc *ssa.MakeClosure, b ssa.Value) *source {
 	if src := tr.val[b]; src != nil {
 		return src
@@ -428,9 +393,8 @@ func (tr *tracker) bindingSource(mc *ssa.MakeClosure, b ssa.Value) *source {
 	return nil
 }
 
-// readsIn reports whether the closure mc may read the data w wrote into
-// root: it loads an overlapping path, or uses the variable without loading
-// it at all, passing its address on.
+// readsIn reports whether mc may read w: it loads an overlapping path, or
+// passes the variable's address on without loading it.
 func (tr *tracker) readsIn(mc *ssa.MakeClosure, root ssa.Value, w cellWrite) bool {
 	fn, ok := mc.Fn.(*ssa.Function)
 	if !ok {

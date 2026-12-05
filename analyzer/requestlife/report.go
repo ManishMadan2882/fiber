@@ -8,9 +8,8 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// report scans for the instructions that move request-scoped data into a
-// location that outlives the handler and emits one diagnostic per proven
-// leak, with the position of the leak and the source of the data.
+// report emits a diagnostic for each value of request data that reaches an
+// escaped location.
 func report(pass *analysis.Pass, tr *tracker, released map[*ssa.Function]bool) {
 	r := reporter{pass: pass, seen: make(map[reportKey]bool)}
 	for _, instr := range tr.instrs {
@@ -27,8 +26,7 @@ func report(pass *analysis.Pass, tr *tracker, released map[*ssa.Function]bool) {
 			}
 			r.emit(pos, tr.leaked(s.val), s)
 		}
-		// Closures handed to a goroutine or a post-handler callback carry
-		// the variables they capture along.
+		// A closure carries the variables it captures.
 		switch i := instr.(type) {
 		case *ssa.Go:
 			if !i.Call.IsInvoke() {
@@ -115,8 +113,7 @@ func (s sink) describe() string {
 	}
 }
 
-// variable renders a witness that names a variable, or "" for the kinds
-// that do not.
+// variable names the variable a witness refers to, if any.
 func (w *witness) variable() string {
 	switch w.kind {
 	case escapeGlobal:
@@ -128,8 +125,7 @@ func (w *witness) variable() string {
 	}
 }
 
-// reach renders the witness as a clause describing memory the sink location
-// is part of, for leaks that go through an escaped container.
+// reach describes memory reachable from the witness.
 func (w *witness) reach() string {
 	switch w.kind {
 	case escapeGlobal, escapeCaptured:
@@ -143,8 +139,7 @@ func (w *witness) reach() string {
 	}
 }
 
-// funcName renders a function for diagnostics: its name, or for a function
-// literal the named function it appears in.
+// funcName names fn, or for a function literal the function it appears in.
 func funcName(fn *ssa.Function) string {
 	if fn.Parent() == nil {
 		return fn.Name()

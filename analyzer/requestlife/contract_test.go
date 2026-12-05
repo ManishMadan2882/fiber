@@ -10,18 +10,8 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// retainSafeMethods are the fiber.Ctx, fiber.Req and fiber.Res methods whose
-// results a caller may keep past the handler: the implementation detaches
-// them from the request buffers (Method and FullURL copy, BaseURL and String
-// build fresh strings, Port formats the address, AllCookies, CookieNames,
-// GetCookie and GetCookies allocate), hands out app-owned state (App, Route,
-// RouteName, Endpoint, FullPath, MountPath, GetRouteURL) or connection-owned
-// state (LocalAddr, RemoteAddr, ClientHelloInfo), returns constants and
-// numbers (Range), or echoes caller-provided data (the Accepts family returns
-// one of its offers, Locals and Value return what the caller stored, Context
-// returns the caller-set context, Done is always nil). Route and FullPath
-// fall back to the request path when no route matched, which only the error
-// handler sees.
+// retainSafeMethods are the Ctx, Req and Res methods whose results may be
+// kept: they copy, return app or connection state, or echo caller data.
 var retainSafeMethods = map[string]bool{
 	"Accepts":                  true,
 	"AcceptsCharsets":          true,
@@ -60,9 +50,8 @@ var retainSafeFuncs = map[string]bool{
 	"Locals": true,
 }
 
-// bindCopiers are the fiber.Bind methods taking a destination that do not
-// leave it pointing into the request: the format decoders allocate, Body
-// dispatches on the content type, and Custom runs a caller-registered binder.
+// bindCopiers are the Bind methods that never leave their destination
+// pointing into the request.
 var bindCopiers = map[string]bool{
 	"Body":    true,
 	"CBOR":    true,
@@ -80,9 +69,7 @@ var loadFiber = sync.OnceValues(func() (*types.Package, error) {
 	return pkgs[0].Types, nil
 })
 
-// fiberContract loads the real fiber package and the contract the analyzer
-// derives from it, so the tests below judge the API with the analyzer's own
-// predicates.
+// fiberContract loads the real fiber package and the analyzer's contract for it.
 func fiberContract(t *testing.T) (*types.Package, *contract) {
 	t.Helper()
 	pkg, err := loadFiber()
@@ -92,9 +79,8 @@ func fiberContract(t *testing.T) (*types.Package, *contract) {
 	return pkg, c
 }
 
-// needsEntry reports whether a function returns data the method tables must
-// classify: a result that can alias request memory and is not already
-// tracked by type as a carrier.
+// needsEntry reports whether fn returns aliasable data that is not a carrier
+// and so must be classified.
 func needsEntry(c *contract, sig *types.Signature) bool {
 	for i := range sig.Results().Len() {
 		if t := sig.Results().At(i).Type(); taintable(t) && !c.isCarrier(t) {
@@ -104,11 +90,8 @@ func needsEntry(c *contract, sig *types.Signature) bool {
 	return false
 }
 
-// Test_RequestScopedMethods_MatchFiberAPI pins the method tables to the real
-// fiber API: every exported interface method whose results can reference
-// request memory must be classified as request-scoped or retain-safe, so a
-// new accessor cannot slip past the analyzer unclassified, and a renamed or
-// removed one cannot leave a stale table entry behind.
+// Test_RequestScopedMethods_MatchFiberAPI fails when an interface method is
+// unclassified or a table entry no longer exists.
 func Test_RequestScopedMethods_MatchFiberAPI(t *testing.T) {
 	t.Parallel()
 	_, c := fiberContract(t)
@@ -133,9 +116,8 @@ func Test_RequestScopedMethods_MatchFiberAPI(t *testing.T) {
 	}
 }
 
-// Test_RequestScopedFuncs_MatchFiberAPI does the same for the fiber package
-// functions that take the context as their first argument, such as the
-// generic Query accessor.
+// Test_RequestScopedFuncs_MatchFiberAPI does the same for package functions
+// that take the context first.
 func Test_RequestScopedFuncs_MatchFiberAPI(t *testing.T) {
 	t.Parallel()
 	pkg, c := fiberContract(t)

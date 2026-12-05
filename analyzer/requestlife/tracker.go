@@ -9,12 +9,9 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// tracker analyzes one top-level function together with the function
-// literals it contains, so values are followed across closure boundaries.
-// The escape pass (escape.go) finds the locations that provably outlive the
-// handler, the taint pass (taint.go, flow.go) finds everything derived from
-// request-scoped data, and the report scan (report.go) looks for the
-// instructions that move the latter into the former.
+// tracker analyzes a top-level function together with its function literals.
+// The escape pass finds the locations that outlive the handler, the taint
+// pass finds request data, and report matches the two.
 type tracker struct {
 	c *contract
 
@@ -86,9 +83,7 @@ func (tr *tracker) collect(fn *ssa.Function) {
 	}
 }
 
-// canonical maps a free variable to the variable it captures, so a variable
-// written in a closure and read in its parent — or the other way around — is
-// one root.
+// canonical maps a free variable to the variable it captures.
 func (tr *tracker) canonical(v ssa.Value) ssa.Value {
 	for {
 		next, ok := tr.link[v]
@@ -99,21 +94,18 @@ func (tr *tracker) canonical(v ssa.Value) ssa.Value {
 	}
 }
 
-// handles reports whether fn takes a context parameter, which makes it a
-// handler, middleware or custom context method.
+// handles reports whether fn takes a context parameter.
 func (tr *tracker) handles(fn *ssa.Function) bool {
 	return slices.ContainsFunc(fn.Params, func(p *ssa.Parameter) bool { return tr.c.isCarrier(p.Type()) })
 }
 
-// seeded reports whether the tree has a context parameter, without which it
-// holds no request-scoped data to report.
+// seeded reports whether any function of the tree takes a context.
 func (tr *tracker) seeded() bool {
 	return slices.ContainsFunc(tr.funcs, tr.handles)
 }
 
-// perRequest reports whether fn runs once per request: it handles one, or is
-// nested in a function that does. The variables of such a function die with
-// the request, whatever captures them.
+// perRequest reports whether fn takes a context or is nested in a function
+// that does.
 func (tr *tracker) perRequest(fn *ssa.Function) bool {
 	for ; fn != nil; fn = fn.Parent() {
 		if tr.handles(fn) {
@@ -123,9 +115,8 @@ func (tr *tracker) perRequest(fn *ssa.Function) bool {
 	return false
 }
 
-// leaves reports whether the closure fn is used other than by calling or
-// deferring it in place: passed on, returned or stored, as a handler being
-// registered is.
+// leaves reports whether the closure fn is used other than by calling it in
+// place, as a registered handler is.
 func (tr *tracker) leaves(fn *ssa.Function) bool {
 	mc := tr.makers[fn]
 	if mc == nil || mc.Referrers() == nil {
@@ -134,8 +125,8 @@ func (tr *tracker) leaves(fn *ssa.Function) bool {
 	return slices.ContainsFunc(*mc.Referrers(), func(ref ssa.Instruction) bool { return !callsInPlace(mc, ref) })
 }
 
-// calledInPlace returns the calls of a closure that is only ever called
-// right where it is created, or nil if the closure is used otherwise.
+// calledInPlace returns the calls of a closure that is only called where it
+// is created, or nil.
 func calledInPlace(mc *ssa.MakeClosure) []*ssa.Call {
 	if mc.Referrers() == nil {
 		return nil
@@ -185,10 +176,8 @@ func aliasOf(v ssa.Value) ssa.Value {
 	}
 }
 
-// location is a storage location an address may refer to: a root variable or
-// container, and the path of field selections and element accesses leading
-// into it. A path through a pointer load is unknown, since the pointer may
-// lead anywhere.
+// location is a root variable or container and a path into it. A path
+// through a pointer load is anyPath.
 type location struct {
 	root ssa.Value
 	path string
@@ -209,9 +198,8 @@ func joinPath(step, rest string) string {
 	return step + rest
 }
 
-// locations resolves the storage locations an address may refer to: the walk
-// steps through field and index selection, slicing and pointer loads, and
-// follows every edge of a phi, since a leak on one path is still a leak.
+// locations resolves the locations addr may refer to, following every phi
+// edge.
 func (tr *tracker) locations(addr ssa.Value) []location {
 	if locs, ok := tr.locs[addr]; ok {
 		return locs

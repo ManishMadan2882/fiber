@@ -7,12 +7,9 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// witness explains why a location outlives the handler. name is set for the
-// global and captured kinds, owner for the captured kind and label for the
-// callback kind. indirect means the location is reached through at least one
-// escaped container or pointer rather than being the variable itself, and at
-// is the instruction that published it, nil when it outlives the handler
-// from the start.
+// witness explains why a location outlives the handler. at is where it was
+// published, nil if from the start. indirect means it is reached through an
+// escaped container or pointer.
 type witness struct {
 	at       ssa.Instruction
 	name     string
@@ -41,8 +38,6 @@ func (w *witness) reached() *witness {
 	return &r
 }
 
-// publishedAt returns the witness for memory reached through w that was
-// published at the instruction at.
 func (w *witness) publishedAt(at ssa.Instruction) *witness {
 	r := *w
 	r.indirect = true
@@ -51,8 +46,7 @@ func (w *witness) publishedAt(at ssa.Instruction) *witness {
 }
 
 // sink is a value an instruction moves into a location that outlives the
-// handler, and the witness explaining why it does. pos overrides the
-// instruction's position, for the cases of a select statement.
+// handler. pos overrides the instruction's position for select cases.
 type sink struct {
 	val  ssa.Value
 	w    *witness
@@ -70,9 +64,7 @@ const (
 	sinkCapture          // carried by a closure a goroutine or callback runs
 )
 
-// sinks lists the values instr moves into locations known to outlive the
-// handler. The escape pass uses it to grow the set of such locations, the
-// report scan to find request data reaching them.
+// sinks lists the values instr moves into escaped locations.
 func (tr *tracker) sinks(instr ssa.Instruction) []sink {
 	switch i := instr.(type) {
 	case *ssa.Store:
@@ -112,9 +104,8 @@ func (tr *tracker) sinks(instr ssa.Instruction) []sink {
 	return nil
 }
 
-// callSinks lists the values a call retains: elements copied into an escaped
-// slice, keys and values put in the app-lifetime State, and callbacks the
-// server runs after the handler returns.
+// callSinks lists the values a call retains: copy sources, State entries and
+// post-handler callbacks.
 func (tr *tracker) callSinks(call *ssa.CallCommon) []sink {
 	if copyCall(call) {
 		if w := tr.containerWitness(call.Args[0]); w != nil {
@@ -135,18 +126,15 @@ func (tr *tracker) callSinks(call *ssa.CallCommon) []sink {
 func goOperands(call *ssa.CallCommon) []ssa.Value {
 	operands := call.Args
 	if call.IsInvoke() || call.StaticCallee() == nil {
-		// The receiver of a go c.Method() call, or a dynamically chosen
-		// function value, escapes with the goroutine as well.
+		// The receiver or the function value escapes too.
 		operands = append([]ssa.Value{call.Value}, operands...)
 	}
 	return operands
 }
 
-// findEscapes finds every location that provably outlives the handler:
-// package-level variables are escaped by definition, and so are the
-// variables a handler closure captures from the function that registers it,
-// which live on for as long as the router keeps the closure. The fixpoint
-// loop grows the set with whatever the sinks move into escaped locations.
+// findEscapes finds the locations that outlive the handler: globals, the
+// variables a registered handler closure captures, and whatever the sinks
+// move into those.
 func (tr *tracker) findEscapes() {
 	tr.indexAccesses()
 	for _, fn := range tr.funcs {
@@ -169,14 +157,9 @@ func (tr *tracker) findEscapes() {
 	}
 }
 
-// escape marks v as outliving the handler and walks back through the
-// aliasing operations to the variables and containers it came from, so later
-// writes into them are recognized as leaks. It reports whether anything new
-// escaped. Closure bindings are deliberately not followed: the goroutine and
-// callback reports at the launch site already cover them, and a closure
-// stored elsewhere is tracked by the taint pass. w is marked indirect, since
-// anything found through it is at least one container away from the escape
-// itself, and records where v was published.
+// escape marks v as escaped and walks back to the variables and containers it
+// aliases, reporting whether v is new. Closure bindings are not followed: the
+// goroutine and callback reports cover them.
 func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 	if _, ok := tr.escapedVals[v]; ok {
 		return false
@@ -190,8 +173,6 @@ func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 			tr.escape(edge, w)
 		}
 	case *ssa.FieldAddr, *ssa.IndexAddr:
-		// The address of a field or element publishes the variable or
-		// container it lies in.
 		for _, loc := range tr.locations(x) {
 			if _, ok := loc.root.(*ssa.Global); !ok {
 				tr.escapedRoots[loc.root] = w
@@ -216,9 +197,8 @@ func (tr *tracker) escape(v ssa.Value, w *witness) bool {
 	return true
 }
 
-// escapeCopy handles a value copied out of a local variable: the copy does
-// not publish the variable, but the pointers its fields hold at that point
-// escape with it.
+// escapeCopy escapes the values stored in a local variable when a copy of it
+// escapes.
 func (tr *tracker) escapeCopy(load *ssa.UnOp, w *witness) {
 	for _, loc := range tr.locations(load.X) {
 		if _, ok := loc.root.(*ssa.Alloc); !ok || loc.path == anyPath {
@@ -241,10 +221,8 @@ func (tr *tracker) escapeCopy(load *ssa.UnOp, w *witness) {
 	}
 }
 
-// addrWitness explains why writing through addr outlives the handler, or
-// returns nil when it does not provably do so. For a store, a variable
-// published at a known point counts only if the data stored there is still
-// in place at that point or written after it, see published.
+// addrWitness returns why a write through addr outlives the handler, or nil.
+// A store into a variable published later must pass published.
 func (tr *tracker) addrWitness(addr ssa.Value, store *ssa.Store) *witness {
 	for _, loc := range tr.locations(addr) {
 		var w *witness
@@ -254,8 +232,7 @@ func (tr *tracker) addrWitness(addr ssa.Value, store *ssa.Store) *witness {
 			continue
 		}
 		if loc.path == anyPath {
-			// The write goes through a pointer loaded from the variable,
-			// into memory the variable merely refers to.
+			// A write through a pointer loaded from the variable.
 			w = w.reached()
 		}
 		return w
@@ -263,8 +240,8 @@ func (tr *tracker) addrWitness(addr ssa.Value, store *ssa.Store) *witness {
 	return nil
 }
 
-// containerWitness explains why the contents of a map, slice or channel
-// value outlive the handler.
+// containerWitness returns why the contents of a container outlive the
+// handler, or nil.
 func (tr *tracker) containerWitness(v ssa.Value) *witness {
 	if w, ok := tr.escapedVals[v]; ok {
 		return w

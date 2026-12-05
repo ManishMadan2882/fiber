@@ -41,7 +41,7 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 	c := newContract(pass.Pkg)
 	if c == nil {
-		return nil, nil //nolint:nilnil // an analyzer without a ResultType returns nil, nil; the package cannot see fiber or fasthttp
+		return nil, nil //nolint:nilnil // no fiber or fasthttp in view
 	}
 	var trees []*tracker
 	for _, fn := range ssaInput.SrcFuncs {
@@ -59,15 +59,12 @@ func run(pass *analysis.Pass) (any, error) {
 		tr.findTaint()
 		report(pass, tr, released)
 	}
-	return nil, nil //nolint:nilnil // an analyzer without a ResultType returns nil, nil
+	return nil, nil //nolint:nilnil // the analyzer has no result
 }
 
-// releasedFuncs finds the functions that opt out of the pooling contract:
-// those calling Abandon or ScheduleReclaim, those calling such a function of
-// the package — the timeout middleware launches its handler goroutine in the
-// handler closure and arms the reclaim in a helper that closure calls — and
-// the closures nested in either. They manage the request lifetime themselves
-// and are not reported on.
+// releasedFuncs returns the functions that call Abandon or ScheduleReclaim,
+// directly or through a function of the package, and the closures nested in
+// them.
 func releasedFuncs(trees []*tracker) map[*ssa.Function]bool {
 	released := make(map[*ssa.Function]bool)
 	for changed := true; changed; {
