@@ -183,13 +183,13 @@ func Test_Req_GetAll_AbsentSlottedHeaders(t *testing.T) {
 	t.Parallel()
 	app := New()
 
-	var got map[string][]string
-	var has map[string]bool
+	var isNil, has map[string]bool
+	var count map[string]int
 	app.Get("/", func(c Ctx) error {
-		got = map[string][]string{}
-		has = map[string]bool{}
+		isNil, has, count = map[string]bool{}, map[string]bool{}, map[string]int{}
 		for _, key := range []string{HeaderContentLength, HeaderTrailer, "X-Absent"} {
-			got[key] = c.Req().GetAll(key)
+			lines := c.Req().GetAll(key)
+			isNil[key], count[key] = lines == nil, len(lines)
 			has[key] = c.Req().HasHeader(key)
 		}
 		return nil
@@ -197,10 +197,10 @@ func Test_Req_GetAll_AbsentSlottedHeaders(t *testing.T) {
 
 	apptest.Do(t, app, "/")
 
-	for key, lines := range got {
-		require.Nil(t, lines, key)
+	for key, wasNil := range isNil {
+		require.True(t, wasNil, key)
 		require.False(t, has[key], key)
-		require.Equal(t, has[key], len(lines) > 0, "GetAll and HasHeader must agree on %s", key)
+		require.Equal(t, has[key], count[key] > 0, "GetAll and HasHeader must agree on %s", key)
 	}
 }
 

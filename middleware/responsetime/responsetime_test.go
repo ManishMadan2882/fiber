@@ -86,6 +86,7 @@ func TestResponseTimeLeavesTimedOutResponse(t *testing.T) {
 	defer close(release)
 	app.Get("/", timeout.New(func(c fiber.Ctx) error {
 		<-c.Context().Done()
+		// requestlife:ignore the handler blocks until the test has read c
 		ctxCh <- c
 		<-release
 		c.Set("X-Late", "1")

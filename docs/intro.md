@@ -176,6 +176,13 @@ app := fiber.New(fiber.Config{
 
 For details, see [Immutable](./api/fiber.md#immutable) in the configuration reference and the [GetString and GetBytes](./api/app.md#getstring) helpers.
 
+Fiber ships a `go vet` tool that reports proven violations of this rule — context values stored in package-level variables or the app [State](./api/state.md), handed to goroutines, or captured by callbacks that run after the handler returns:
+
+```bash
+go install github.com/gofiber/fiber/v3/cmd/fiberlint@latest
+go vet -vettool=$(which fiberlint) ./...
+```
+
 ## Explore the Ecosystem
 
 Fiber is more than the core module. When your application grows, these officially maintained building blocks are one import away:

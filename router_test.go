@@ -4262,7 +4262,7 @@ func Test_Router_UnrootedTargetIsRooted(t *testing.T) {
 				return c.Next()
 			})
 			app.All("/*", func(c Ctx) error {
-				seen = c.Path()
+				seen = utils.CopyString(c.Path())
 				return c.SendString("catch-all")
 			})
 
@@ -4307,7 +4307,7 @@ func Test_Router_SlashesOnlyTargetIsRoot(t *testing.T) {
 				return c.Next()
 			})
 			app.Get(pattern, func(c Ctx) error {
-				seen = c.Path()
+				seen = utils.CopyString(c.Path())
 				return c.SendString("catch-all")
 			})
 

@@ -16,6 +16,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -67,7 +68,7 @@ func adaptorTestRecordURL(app *fiber.App) *string {
 	var after string
 	app.Use(func(c fiber.Ctx) error {
 		err := c.Next()
-		after = c.OriginalURL()
+		after = utils.CopyString(c.OriginalURL())
 		return err
 	})
 	return &after

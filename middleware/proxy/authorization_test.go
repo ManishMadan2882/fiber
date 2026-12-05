@@ -6,6 +6,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -53,7 +54,7 @@ func Test_Proxy_Do_LeavesAuthorizationAsReceived(t *testing.T) {
 						return err
 					}
 					seen = string(c.Response().Body())
-					after = c.Get(fiber.HeaderAuthorization)
+					after = utils.CopyString(c.Get(fiber.HeaderAuthorization))
 					return c.Next()
 				})
 				app.Use(Forward("http://" + nextAddr))
@@ -100,7 +101,7 @@ func Test_Proxy_Do_HopByHopAuthorizationStaysRemoved(t *testing.T) {
 				if err := Do(c, tc.addr); err != nil {
 					return err
 				}
-				seen, after = string(c.Response().Body()), c.Get(fiber.HeaderAuthorization)
+				seen, after = string(c.Response().Body()), utils.CopyString(c.Get(fiber.HeaderAuthorization))
 				return c.Next()
 			})
 			app.Use(Forward("http://" + nextAddr))

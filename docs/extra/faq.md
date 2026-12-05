@@ -219,3 +219,5 @@ panic: id (N) <= evictCount (M)
 The crash is decoupled from your handler in both time and call stack, so ordinary tests and even the `-race` detector usually miss it.
 
 The fix is to detach the value before you keep it: copy it with `utils.CopyString` (or `strings.Clone`), or enable [`Immutable`](../api/fiber.md#immutable). A full reproduction is in [gofiber/fiber#4464](https://github.com/gofiber/fiber/issues/4464).
+
+Many of these bugs can be caught before they ship: the `fiberlint` vet tool reports context values that provably outlive their handler; see [Zero Allocation](../intro.md#zero-allocation).
