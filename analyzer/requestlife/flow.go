@@ -10,16 +10,17 @@ import (
 )
 
 // cellWrite is request data written at path in a root. store is set only
-// for a definite write, which a later definite write kills.
+// for a definite write, a *ssa.Store or *ssa.MapUpdate, which a later
+// definite write kills.
 type cellWrite struct {
-	store *ssa.Store
+	store ssa.Instruction
 	src   *source
 	path  string
 }
 
 type cellKey struct {
 	root  ssa.Value
-	store *ssa.Store
+	store ssa.Instruction
 	path  string
 }
 
@@ -165,11 +166,38 @@ func (tr *tracker) fieldObserved(v ssa.Value, field int) bool {
 	return false
 }
 
-// definite reports whether store replaces everything at loc: a direct write
-// to a local variable in its own function.
-func definite(store *ssa.Store, loc location) bool {
-	alloc, ok := loc.root.(*ssa.Alloc)
-	return ok && store.Parent() == alloc.Parent() && loc.path != anyPath && !strings.Contains(loc.path, "[]")
+// definite reports whether write replaces everything at loc: a direct write
+// to a local variable, or to a constant index or key of a slice or map, in
+// the function creating it.
+func definite(write ssa.Instruction, loc location) bool {
+	created := creation(loc.root)
+	return created != nil && write.Parent() == created.Parent() && loc.path != anyPath &&
+		!strings.Contains(loc.path, anyIndex+"/")
+}
+
+// creation returns the instruction creating root when it is a local variable
+// or a slice or map made in place.
+func creation(root ssa.Value) ssa.Instruction {
+	switch r := root.(type) {
+	case *ssa.Alloc:
+		return r
+	case *ssa.MakeSlice:
+		return r
+	case *ssa.MakeMap:
+		return r
+	default:
+		return nil
+	}
+}
+
+// updateLocation returns the entry a map update writes: the map, and its
+// constant key as the path.
+func (tr *tracker) updateLocation(u *ssa.MapUpdate) (location, bool) {
+	key, ok := u.Key.(*ssa.Const)
+	if !ok || key.Value == nil {
+		return location{}, false
+	}
+	return location{root: tr.canonical(u.Map), path: "{" + key.Value.ExactString() + "}/"}, true
 }
 
 // visible reports whether instr, which reads or captures root, can observe w.
@@ -239,8 +267,8 @@ func (tr *tracker) liveBlocks(w cellWrite, root ssa.Value) map[*ssa.BasicBlock]b
 // runsAfter reports whether to can execute after from without first running
 // the instruction that creates the variable root again.
 func (tr *tracker) runsAfter(from, to ssa.Instruction, root ssa.Value) bool {
-	alloc, ok := root.(*ssa.Alloc)
-	if !ok {
+	alloc := creation(root)
+	if alloc == nil {
 		return true
 	}
 	b := from.Block()
@@ -260,7 +288,7 @@ func (tr *tracker) runsAfter(from, to ssa.Instruction, root ssa.Value) bool {
 
 // entered returns the blocks reachable from b before alloc runs again, each
 // with the position execution reaches in it.
-func (tr *tracker) entered(b *ssa.BasicBlock, alloc *ssa.Alloc) map[*ssa.BasicBlock]int {
+func (tr *tracker) entered(b *ssa.BasicBlock, alloc ssa.Instruction) map[*ssa.BasicBlock]int {
 	key := enteredKey{block: b, alloc: alloc}
 	if limits, ok := tr.enteredFrom[key]; ok {
 		return limits
@@ -280,13 +308,13 @@ func (tr *tracker) entered(b *ssa.BasicBlock, alloc *ssa.Alloc) map[*ssa.BasicBl
 
 type enteredKey struct {
 	block *ssa.BasicBlock
-	alloc *ssa.Alloc
+	alloc ssa.Instruction
 }
 
 // published reports whether the data store writes into loc is still in place
 // when the variable is published at at, or written after it. A nil at means
 // published from the start.
-func (tr *tracker) published(store *ssa.Store, loc location, at ssa.Instruction) bool {
+func (tr *tracker) published(store ssa.Instruction, loc location, at ssa.Instruction) bool {
 	if at == nil || !definite(store, loc) {
 		return true
 	}
@@ -344,17 +372,23 @@ func (tr *tracker) firstKill(root ssa.Value, b *ssa.BasicBlock, from int, path s
 // overwrites collects the definite writes to root per block, in order.
 func (tr *tracker) overwrites(root ssa.Value) map[*ssa.BasicBlock][]overwrite {
 	out := make(map[*ssa.BasicBlock][]overwrite)
-	alloc, ok := root.(*ssa.Alloc)
-	if !ok {
+	created := creation(root)
+	if created == nil {
 		return out
 	}
-	for _, b := range alloc.Parent().Blocks {
+	for _, b := range created.Parent().Blocks {
 		for i, instr := range b.Instrs {
-			store, ok := instr.(*ssa.Store)
-			if !ok {
-				continue
+			var locs []location
+			switch w := instr.(type) {
+			case *ssa.Store:
+				locs = tr.locations(w.Addr)
+			case *ssa.MapUpdate:
+				if loc, ok := tr.updateLocation(w); ok {
+					locs = []location{loc}
+				}
+			default:
 			}
-			if locs := tr.locations(store.Addr); len(locs) == 1 && locs[0].root == root && definite(store, locs[0]) {
+			if len(locs) == 1 && locs[0].root == root && definite(instr, locs[0]) {
 				out[b] = append(out[b], overwrite{pos: i, path: locs[0].path})
 			}
 		}

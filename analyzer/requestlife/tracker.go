@@ -177,7 +177,8 @@ func aliasOf(v ssa.Value) ssa.Value {
 }
 
 // location is a root variable or container and a path into it. A path
-// through a pointer load is anyPath.
+// through a pointer load is anyPath. An element step is "[i]/" for a constant
+// index and "[]/" for any other.
 type location struct {
 	root ssa.Value
 	path string
@@ -188,7 +189,27 @@ const anyPath = "?"
 // overlaps reports whether two paths into the same root can share memory:
 // one contains the other, or either is unknown.
 func overlaps(a, b string) bool {
-	return a == anyPath || b == anyPath || strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+	if a == anyPath || b == anyPath {
+		return true
+	}
+	for a != "" && b != "" {
+		var stepA, stepB string
+		stepA, a, _ = strings.Cut(a, "/")
+		stepB, b, _ = strings.Cut(b, "/")
+		if stepA != stepB && stepA != anyIndex && stepB != anyIndex {
+			return false
+		}
+	}
+	return true
+}
+
+const anyIndex = "[]"
+
+func indexStep(index ssa.Value) string {
+	if c, ok := index.(*ssa.Const); ok && c.Value != nil {
+		return "[" + c.Value.ExactString() + "]/"
+	}
+	return anyIndex + "/"
 }
 
 func joinPath(step, rest string) string {
@@ -216,8 +237,14 @@ func (tr *tracker) locations(addr ssa.Value) []location {
 		case *ssa.FieldAddr:
 			walk(x.X, joinPath(strconv.Itoa(x.Field)+"/", path))
 		case *ssa.IndexAddr:
-			walk(x.X, joinPath("[]/", path))
+			walk(x.X, joinPath(indexStep(x.Index), path))
 		case *ssa.Slice:
+			if x.Low != nil {
+				// Indices into the slice are shifted from those of x.
+				if step, rest, ok := strings.Cut(path, "/"); ok && strings.HasPrefix(step, "[") {
+					path = anyIndex + "/" + rest
+				}
+			}
 			walk(x.X, path)
 		case *ssa.Phi:
 			for _, edge := range x.Edges {

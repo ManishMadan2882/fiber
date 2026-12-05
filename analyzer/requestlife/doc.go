@@ -46,16 +46,15 @@
 // Copying data out of the request buffers ends the tracking: string/[]byte
 // conversions, appending bytes, and calls such as strings.Clone,
 // utils.CopyString or fmt.Sprintf. String concatenation is treated as a copy
-// too, which it is unless every other operand is empty at run time.
-// Assigning the copy back to the same variable or field in the same function
-// (id = strings.Clone(id)) clears it from that point on, including for a
-// variable published after the copy; slice and map elements are not tracked
-// that finely. The Immutable
-// setting makes the values safe at run time, but configuration is invisible
-// to the analyzer: copy explicitly instead. Methods that already return
-// detached or app-owned data (Method, BaseURL, FullURL, CookieNames, Route,
-// ...) are never sources, and neither are the names, values and file names
-// of a multipart form, which mime/multipart parses into memory of its own.
+// too, which it is unless every other operand is empty at run time. Assigning
+// the copy back to the same variable, field, constant index or constant map key
+// in the same function (id = strings.Clone(id)) clears it from that point on,
+// including for a variable published after the copy. The Immutable setting
+// makes the values safe at run time, but configuration is invisible to the
+// analyzer: copy explicitly instead. Methods that already return detached or
+// app-owned data (Method, BaseURL, FullURL, CookieNames, Route, ...) are never
+// sources, and neither are the names, values and file names of a multipart
+// form, which mime/multipart parses into memory of its own.
 //
 // A function that calls Abandon or ScheduleReclaim — directly or through
 // another function of its package — has opted out of the pooling contract

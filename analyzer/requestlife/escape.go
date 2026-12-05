@@ -72,7 +72,7 @@ func (tr *tracker) sinks(instr ssa.Instruction) []sink {
 			return []sink{{val: i.Val, w: w, kind: sinkStore}}
 		}
 	case *ssa.MapUpdate:
-		if w := tr.containerWitness(i.Map); w != nil {
+		if w := tr.containerWitness(i.Map); w != nil && tr.updatePublished(i, w) {
 			return []sink{{val: i.Key, w: w, kind: sinkStore}, {val: i.Value, w: w, kind: sinkStore}}
 		}
 	case *ssa.Send:
@@ -238,6 +238,13 @@ func (tr *tracker) addrWitness(addr ssa.Value, store *ssa.Store) *witness {
 		return w
 	}
 	return nil
+}
+
+// updatePublished reports whether the entry u writes is still in place when
+// the map is published, see published.
+func (tr *tracker) updatePublished(u *ssa.MapUpdate, w *witness) bool {
+	loc, ok := tr.updateLocation(u)
+	return !ok || tr.published(u, loc, w.at)
 }
 
 // containerWitness returns why the contents of a container outlive the

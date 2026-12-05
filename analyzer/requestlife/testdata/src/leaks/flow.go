@@ -149,3 +149,52 @@ func publishedBeforeWrite(c fiber.Ctx) error {
 	u.name = c.Params("name") // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable users`
 	return nil
 }
+
+var (
+	names    []string
+	pair     [2]string
+	labels   map[string]string
+	accounts []user
+)
+
+// elementsClonedFirst copies each element at a constant index or key before
+// the container escapes.
+func elementsClonedFirst(c fiber.Ctx) error {
+	s := []string{c.Params("a")}
+	s[0] = strings.Clone(s[0])
+	names = s
+	m := make([]string, 1)
+	m[0] = c.Params("a")
+	m[0] = strings.Clone(m[0])
+	names = m
+	var a [2]string
+	a[0] = c.Params("a")
+	a[0] = strings.Clone(a[0])
+	pair = a
+	l := map[string]string{"k": c.Params("a")}
+	l["k"] = strings.Clone(l["k"])
+	labels = l
+	us := []user{{name: c.Params("a")}}
+	us[0].name = strings.Clone(us[0].name)
+	accounts = us
+	return nil
+}
+
+// elementsLeftInPlace copies another element, one at an unknown index, or one
+// through a reslice that shifts the indices.
+func elementsLeftInPlace(c fiber.Ctx, i int) error {
+	s := []string{c.Params("a"), ""} // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable names`
+	s[1] = strings.Clone(s[1])
+	names = s
+	u := []string{c.Params("b"), ""} // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable names`
+	u[i] = strings.Clone(u[i])
+	names = u
+	r := []string{c.Params("c"), ""} // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable names`
+	t := r[1:]
+	t[0] = strings.Clone(t[0])
+	names = r
+	l := map[string]string{"k": c.Params("d")} // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable labels`
+	l["j"] = strings.Clone(l["k"])
+	labels = l
+	return nil
+}
