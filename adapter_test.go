@@ -19,6 +19,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -802,7 +803,7 @@ func Test_Adapter_FastHTTP_RestoresRequestLine(t *testing.T) {
 			app := New()
 			app.Use(func(c Ctx) error {
 				err := c.Next()
-				after = c.OriginalURL()
+				after = utils.CopyString(c.OriginalURL())
 				return err
 			})
 			app.Use(func(ctx *fasthttp.RequestCtx) error {
@@ -1225,7 +1226,7 @@ func Test_HTTPHandler_Direct_RestoresRequestLine(t *testing.T) {
 			app := New()
 			app.Use(func(c Ctx) error {
 				defer func() {
-					after = c.OriginalURL()
+					after = utils.CopyString(c.OriginalURL())
 					if recover() != nil {
 						c.Status(StatusTeapot)
 					}

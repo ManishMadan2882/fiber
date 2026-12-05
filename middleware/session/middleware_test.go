@@ -3056,6 +3056,7 @@ func Test_Session_LeaveCtx_NextRequestOfTheConnection(t *testing.T) {
 	)
 	app.Get("/", func(c fiber.Ctx) error {
 		if held == nil {
+			// requestlife:ignore the test serves the next request on the held context
 			held = apptest.CtxFor(t, app, c.RequestCtx())
 			sess = mustGet(t, store, held)
 			sess.leaveCtx(held.RequestCtx())

@@ -39,6 +39,7 @@ func requireResetWaits(t *testing.T, ctx *fasthttp.RequestCtx, release chan stru
 	t.Helper()
 
 	reset := make(chan struct{})
+	// requestlife:ignore the reset races the handler that holds ctx on purpose
 	go func() {
 		ctx.ResetUserValues()
 		close(reset)

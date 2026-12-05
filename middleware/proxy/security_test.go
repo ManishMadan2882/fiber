@@ -24,6 +24,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/redact"
 	"github.com/gofiber/fiber/v3/internal/tlstest"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -1981,7 +1982,7 @@ func Test_Security_KeepHopByHopHeaders_Balancer(t *testing.T) {
 			t.Parallel()
 			seen := make(chan [2]string, 1)
 			_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error {
-				seen <- [2]string{c.Get(fiber.HeaderProxyAuthorization), c.Get(fiber.HeaderKeepAlive)}
+				seen <- [2]string{utils.CopyString(c.Get(fiber.HeaderProxyAuthorization)), utils.CopyString(c.Get(fiber.HeaderKeepAlive))}
 				c.Set(fiber.HeaderProxyAuthenticate, "Basic")
 				c.Set(fiber.HeaderKeepAlive, "timeout=7")
 				return c.SendString("ok")
@@ -2023,7 +2024,7 @@ func Test_Security_KeepHopByHopHeaders_Do(t *testing.T) {
 
 	seen := make(chan string, 1)
 	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error {
-		seen <- c.Get(fiber.HeaderProxyAuthorization)
+		seen <- utils.CopyString(c.Get(fiber.HeaderProxyAuthorization))
 		c.Set(fiber.HeaderProxyAuthenticate, "Basic")
 		return c.SendString("ok")
 	})

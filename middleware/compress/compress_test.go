@@ -681,7 +681,7 @@ func Test_Compress_RequestHeaderUntouched(t *testing.T) {
 	seen := make(chan string, 1)
 	app.Use(func(c fiber.Ctx) error {
 		err := c.Next()
-		seen <- c.Get(fiber.HeaderAcceptEncoding)
+		seen <- utils.CopyString(c.Get(fiber.HeaderAcceptEncoding))
 		return err
 	})
 	app.Use(New())

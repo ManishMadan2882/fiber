@@ -1143,7 +1143,11 @@ func Test_Proxy_Balancer_CustomClientBodyMoved(t *testing.T) {
 				Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{
 					proxyTestMemoryClient{sent: sent, body: body, raw: tc.raw},
 				}},
-				ModifyResponse: func(c fiber.Ctx) error { adopted <- c.Response().Body(); return nil },
+				ModifyResponse: func(c fiber.Ctx) error {
+					// requestlife:ignore the test checks the body is the upstream buffer, not a copy
+					adopted <- c.Response().Body()
+					return nil
+				},
 			}))
 
 			apptest.ExpectBody(t, app, "/", fiber.StatusOK, string(body))
@@ -2567,7 +2571,7 @@ func Test_Proxy_Forward_RestoresHost(t *testing.T) {
 	seen := make(chan string, 1)
 	app.Use(func(c fiber.Ctx) error {
 		err := c.Next()
-		seen <- c.Hostname()
+		seen <- utils.CopyString(c.Hostname())
 		return err
 	})
 	app.Use(Forward("http://" + addr))

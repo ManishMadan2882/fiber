@@ -9,6 +9,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/redact"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -233,7 +234,7 @@ func Test_CSRF_CrossOriginProtection_IgnoresForwardedHost(t *testing.T) {
 			// Without this the test passes vacuously when proxy trust is off.
 			var seenHost string
 			app.Use(func(c fiber.Ctx) error {
-				seenHost = c.Host()
+				seenHost = utils.CopyString(c.Host())
 				return c.Next()
 			})
 			app.Use(NewCrossOriginProtection())

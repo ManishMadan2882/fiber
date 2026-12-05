@@ -4042,6 +4042,7 @@ func ctxTestBReleasedCtx(t *testing.T, onRequest func(c Ctx)) Ctx {
 	app := New()
 	var released Ctx
 	app.Get("/test", func(c Ctx) error {
+		// requestlife:ignore the *_AfterRelease tests probe the released context
 		released = c
 		if onRequest != nil {
 			onRequest(c)
@@ -4171,6 +4172,7 @@ func Test_Ctx_Value_InGoroutine(t *testing.T) {
 		c.Locals("test", "value")
 
 		// Simulate a goroutine that uses the context (like minio.GetObject)
+		// requestlife:ignore the goroutine probes the released context on purpose
 		go func() {
 			// Wait for handler to complete and context to be released
 			<-start
@@ -10013,7 +10015,7 @@ func Test_Ctx_SendFile_KeepsAcceptEncoding(t *testing.T) {
 	var seen string
 	app.Use(func(c Ctx) error {
 		err := c.Next()
-		seen = c.Get(HeaderAcceptEncoding)
+		seen = utils.CopyString(c.Get(HeaderAcceptEncoding))
 		return err
 	})
 	app.Get("/", func(c Ctx) error { return c.SendFile("./ctx.go") })

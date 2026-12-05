@@ -2075,10 +2075,10 @@ func Test_HTTPMiddleware_PropagatesHeaderRemoval(t *testing.T) {
 	})))
 	app.Post("/", func(c fiber.Ctx) error {
 		got = seen{
-			forwardedFor:  c.Get("X-Forwarded-For"),
-			authorization: c.Get(fiber.HeaderAuthorization),
-			kept:          c.Get("X-Kept"),
-			contentType:   c.Get(fiber.HeaderContentType),
+			forwardedFor:  utils.CopyString(c.Get("X-Forwarded-For")),
+			authorization: utils.CopyString(c.Get(fiber.HeaderAuthorization)),
+			kept:          utils.CopyString(c.Get("X-Kept")),
+			contentType:   utils.CopyString(c.Get(fiber.HeaderContentType)),
 			body:          string(c.Body()),
 		}
 		return c.SendString("ok")
@@ -2128,7 +2128,7 @@ func Test_HTTPMiddleware_TrailerDoesNotBecomeHeader(t *testing.T) {
 				trailer     []string
 				body        string
 				got         []string
-				headers     map[string][]string
+				fromHeaders []string
 				trailerKeys int
 			)
 
@@ -2147,8 +2147,12 @@ func Test_HTTPMiddleware_TrailerDoesNotBecomeHeader(t *testing.T) {
 				})
 			}))
 			app.Post("/", func(c fiber.Ctx) error {
-				got = c.GetAll(owned)
-				headers = c.GetReqHeaders()
+				for _, v := range c.GetAll(owned) {
+					got = append(got, utils.CopyString(v))
+				}
+				for _, v := range c.GetReqHeaders()[owned] {
+					fromHeaders = append(fromHeaders, utils.CopyString(v))
+				}
 				trailerKeys = len(c.Request().Header.PeekTrailerKeys())
 				return c.SendString("ok")
 			})
@@ -2165,7 +2169,7 @@ func Test_HTTPMiddleware_TrailerDoesNotBecomeHeader(t *testing.T) {
 			require.Equal(t, "a=1", body)
 			require.Empty(t, trailer)
 			require.Equal(t, tt.want, got)
-			require.Equal(t, tt.want, headers[owned])
+			require.Equal(t, tt.want, fromHeaders)
 			require.Zero(t, trailerKeys)
 		})
 	}
@@ -2194,7 +2198,7 @@ func Test_HTTPMiddleware_HeaderFidelity(t *testing.T) {
 			for _, v := range c.Request().Header.PeekAll("X-Forwarded-For") {
 				values = append(values, string(v))
 			}
-			uriHost, hdrHost = c.Host(), c.Get(fiber.HeaderHost)
+			uriHost, hdrHost = utils.CopyString(c.Host()), utils.CopyString(c.Get(fiber.HeaderHost))
 			return c.SendString("ok")
 		})
 
@@ -2270,7 +2274,7 @@ func Test_HTTPMiddleware_PropagatesConnectionRewrite(t *testing.T) {
 				}
 			})))
 			app.Get("/", func(c fiber.Ctx) error {
-				got = c.Get(fiber.HeaderConnection)
+				got = utils.CopyString(c.Get(fiber.HeaderConnection))
 				gotClose = c.Request().Header.ConnectionClose()
 				return c.SendString("ok")
 			})
@@ -2374,7 +2378,7 @@ func Test_HTTPMiddleware_JoinsRepeatedConnectionValues(t *testing.T) {
 				// A middleware resuming here — or the app's ErrorHandler, which
 				// runs once this returns — reads the same field a downstream
 				// proxy would, so it has to survive the whole chain intact.
-				afterNext = c.Get(fiber.HeaderConnection)
+				afterNext = utils.CopyString(c.Get(fiber.HeaderConnection))
 				finalClose = c.Response().Header.ConnectionClose()
 				return err
 			})
@@ -2382,7 +2386,7 @@ func Test_HTTPMiddleware_JoinsRepeatedConnectionValues(t *testing.T) {
 				r.Header[http.CanonicalHeaderKey(fiber.HeaderConnection)] = tc.write
 			})))
 			app.Get("/", func(c fiber.Ctx) error {
-				got = c.Get(fiber.HeaderConnection)
+				got = utils.CopyString(c.Get(fiber.HeaderConnection))
 				gotClose = c.Request().Header.ConnectionClose()
 				return c.SendString("ok")
 			})
@@ -2646,6 +2650,7 @@ func Test_FiberAdaptors_TimedOutRequest(t *testing.T) {
 			seen := make(chan *fasthttp.RequestCtx, 1)
 			release := make(chan struct{})
 			finished := make(chan struct{})
+			// requestlife:ignore the test compares the RequestCtx the requests ran on
 			handler := tc.build(timeout.New(func(c fiber.Ctx) error {
 				if c.Path() != "/slow" {
 					seen <- c.RequestCtx()
@@ -2720,8 +2725,10 @@ func Test_FiberApp_RequestHeaders_Linear(t *testing.T) {
 	app.Get("/", func(c fiber.Ctx) error {
 		s := seen{
 			repeated: strings.Join(c.GetReqHeaders()["X-Repeated"], ","),
-			cookie:   c.Get(fiber.HeaderCookie), agent: c.Get(fiber.HeaderUserAgent), ctype: c.Get(fiber.HeaderContentType),
-			last: c.Get("X-Name-" + strconv.Itoa(n-1)),
+			cookie:   utils.CopyString(c.Get(fiber.HeaderCookie)),
+			agent:    utils.CopyString(c.Get(fiber.HeaderUserAgent)),
+			ctype:    utils.CopyString(c.Get(fiber.HeaderContentType)),
+			last:     utils.CopyString(c.Get("X-Name-" + strconv.Itoa(n-1))),
 		}
 		for name := range c.Request().Header.All() {
 			if strings.HasPrefix(string(name), "X-Name-") {
@@ -3079,8 +3086,12 @@ func Test_HTTPMiddleware_RequestHeaders_Linear(t *testing.T) {
 			app.Get("/", func(c fiber.Ctx) error {
 				got = seen{
 					repeated: strings.Join(c.GetReqHeaders()["X-Repeated"], ","),
-					cookie:   c.Get(fiber.HeaderCookie), agent: c.Get(fiber.HeaderUserAgent), ctype: c.Get(fiber.HeaderContentType),
-					last: c.Get("X-Name-" + strconv.Itoa(n-1)), set: c.Get("X-Set"), gone: c.Get("X-Gone"),
+					cookie:   utils.CopyString(c.Get(fiber.HeaderCookie)),
+					agent:    utils.CopyString(c.Get(fiber.HeaderUserAgent)),
+					ctype:    utils.CopyString(c.Get(fiber.HeaderContentType)),
+					last:     utils.CopyString(c.Get("X-Name-" + strconv.Itoa(n-1))),
+					set:      utils.CopyString(c.Get("X-Set")),
+					gone:     utils.CopyString(c.Get("X-Gone")),
 				}
 				for name := range c.Request().Header.All() {
 					if strings.HasPrefix(string(name), "X-Name-") {

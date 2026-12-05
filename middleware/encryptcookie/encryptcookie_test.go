@@ -876,6 +876,7 @@ func Test_Middleware_LeavesTimedOutResponse(t *testing.T) {
 	app := newApp(Config{Key: GenerateKey(32)}, timeout.New(func(c fiber.Ctx) error {
 		c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
 		<-c.Context().Done()
+		// requestlife:ignore the handler blocks until the test has read c
 		ctxCh <- c
 		<-release
 		return nil

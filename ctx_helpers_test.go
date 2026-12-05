@@ -189,7 +189,10 @@ func Test_Req_GetAll_AbsentSlottedHeaders(t *testing.T) {
 		got = map[string][]string{}
 		has = map[string]bool{}
 		for _, key := range []string{HeaderContentLength, HeaderTrailer, "X-Absent"} {
-			got[key] = c.Req().GetAll(key)
+			got[key] = nil
+			for _, line := range c.Req().GetAll(key) {
+				got[key] = append(got[key], utils.CopyString(line))
+			}
 			has[key] = c.Req().HasHeader(key)
 		}
 		return nil

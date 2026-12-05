@@ -6,6 +6,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -31,7 +32,7 @@ func Test_Proxy_LeavesTheProtocolAsReceived(t *testing.T) {
 					c.Request().Header.SetProtocol(proto)
 					before = strings.Clone(c.Protocol())
 					err := c.Next()
-					after = c.Protocol()
+					after = utils.CopyString(c.Protocol())
 					return err
 				})
 				app.Use(forward)
@@ -81,7 +82,7 @@ func Test_Proxy_Do_LeavesTheUserAgentAsReceived(t *testing.T) {
 				if err := Do(c, "http://"+checkAddr+"/", tc.client); err != nil {
 					return err
 				}
-				seen, after = string(c.Response().Body()), c.Get(fiber.HeaderUserAgent)
+				seen, after = string(c.Response().Body()), utils.CopyString(c.Get(fiber.HeaderUserAgent))
 				return c.Next()
 			})
 			app.Use(Forward("http://" + nextAddr))
@@ -120,7 +121,7 @@ func Test_Proxy_Balancer_LeavesTheUserAgentAndHostAsReceived(t *testing.T) {
 			var userAgent, host string
 			app.Use(func(c fiber.Ctx) error {
 				err := c.Next()
-				userAgent, host = c.Get(fiber.HeaderUserAgent), string(c.Request().Header.Host())
+				userAgent, host = utils.CopyString(c.Get(fiber.HeaderUserAgent)), string(c.Request().Header.Host())
 				return err
 			})
 			app.Use(Balancer(Config{Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{tc.client}}}))

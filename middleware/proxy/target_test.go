@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -913,7 +914,7 @@ func Test_Proxy_KeepsQueryArgsChange(t *testing.T) {
 				if err := first(c); err != nil {
 					return err
 				}
-				query, line = c.Query("as_user"), c.OriginalURL()
+				query, line = utils.CopyString(c.Query("as_user")), utils.CopyString(c.OriginalURL())
 				return c.Next()
 			}, Balancer(Config{Servers: []string{addr}}))
 			resp := rawRequest(t, app, "/?as_user=alice&year=2026", "example.com")

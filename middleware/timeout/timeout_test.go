@@ -578,6 +578,7 @@ func TestTimeout_AbandonedCtxReclaimed(t *testing.T) {
 			ctxCh := make(chan fiber.Ctx, 1)
 			release := make(chan struct{})
 			app.Get("/reclaim", New(func(c fiber.Ctx) error {
+				// requestlife:ignore the handler blocks until the test has read c
 				ctxCh <- c
 				// Keep "running" past the timeout until the test releases us, simulating
 				// a slow upstream.
@@ -620,6 +621,7 @@ func Test_Timeout_ClosesWhatTheTimedOutRequestLeftOpen(t *testing.T) {
 			ctxCh := make(chan fiber.Ctx, 1)
 			release, writerDone := make(chan struct{}), make(chan struct{})
 			app.Get("/", New(func(c fiber.Ctx) error {
+				// requestlife:ignore the handler blocks until the test has read c
 				ctxCh <- c
 				c.Locals("resource", closerFunc(func() { localClosed.Store(true) }))
 				<-release
@@ -687,6 +689,7 @@ func Test_Timeout_LeavesRequestToFastHTTPHandlerThatGaveUp(t *testing.T) {
 					<-onTimeout
 				}
 				ctx.TimeoutError("busy")
+				// requestlife:ignore the goroutine checks what the timed-out request left behind
 				go func() {
 					<-release
 					kept <- ctx.UserValue("resource") != nil
@@ -868,6 +871,7 @@ func Test_Timeout_NestedOuterDeadlineFirst(t *testing.T) {
 	ctxCh := make(chan fiber.Ctx, 1)
 	release := make(chan struct{})
 	app.Get("/", New(func(c fiber.Ctx) error {
+		// requestlife:ignore the handler blocks until the test has read c
 		ctxCh <- c
 		<-release
 		return nil
@@ -902,6 +906,7 @@ func Test_Timeout_NestedInnerFirst(t *testing.T) {
 	ctxCh := make(chan fiber.Ctx, 1)
 	release := make(chan struct{})
 	app.Get("/", New(func(c fiber.Ctx) error {
+		// requestlife:ignore the handler blocks until the test has read c
 		ctxCh <- c
 		<-release
 		return nil
