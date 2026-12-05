@@ -2107,6 +2107,17 @@ func Test_HTTPMiddleware_PropagatesHeaderRemoval(t *testing.T) {
 func Test_HTTPMiddleware_TrailerDoesNotBecomeHeader(t *testing.T) {
 	t.Parallel()
 	const owned = "X-Authenticated-User"
+	// copyAll copies values out of the request buffers, keeping nil apart from empty.
+	copyAll := func(values []string) []string {
+		if values == nil {
+			return nil
+		}
+		out := make([]string, len(values))
+		for i, v := range values {
+			out[i] = utils.CopyString(v)
+		}
+		return out
+	}
 
 	// Fiber drops the trailer section before r.Trailer is built: as the request arrives or, streamed, once the body is read.
 	tests := []struct {
@@ -2128,7 +2139,7 @@ func Test_HTTPMiddleware_TrailerDoesNotBecomeHeader(t *testing.T) {
 				trailer     []string
 				body        string
 				got         []string
-				fromHeaders []string
+				headers     map[string][]string
 				trailerKeys int
 			)
 
@@ -2147,12 +2158,8 @@ func Test_HTTPMiddleware_TrailerDoesNotBecomeHeader(t *testing.T) {
 				})
 			}))
 			app.Post("/", func(c fiber.Ctx) error {
-				for _, v := range c.GetAll(owned) {
-					got = append(got, utils.CopyString(v))
-				}
-				for _, v := range c.GetReqHeaders()[owned] {
-					fromHeaders = append(fromHeaders, utils.CopyString(v))
-				}
+				got = copyAll(c.GetAll(owned))
+				headers = map[string][]string{owned: copyAll(c.GetReqHeaders()[owned])}
 				trailerKeys = len(c.Request().Header.PeekTrailerKeys())
 				return c.SendString("ok")
 			})
@@ -2169,7 +2176,7 @@ func Test_HTTPMiddleware_TrailerDoesNotBecomeHeader(t *testing.T) {
 			require.Equal(t, "a=1", body)
 			require.Empty(t, trailer)
 			require.Equal(t, tt.want, got)
-			require.Equal(t, tt.want, fromHeaders)
+			require.Equal(t, tt.want, headers[owned])
 			require.Zero(t, trailerKeys)
 		})
 	}
@@ -2650,14 +2657,15 @@ func Test_FiberAdaptors_TimedOutRequest(t *testing.T) {
 			seen := make(chan *fasthttp.RequestCtx, 1)
 			release := make(chan struct{})
 			finished := make(chan struct{})
-			// requestlife:ignore the test compares the RequestCtx the requests ran on
 			handler := tc.build(timeout.New(func(c fiber.Ctx) error {
 				if c.Path() != "/slow" {
+					// requestlife:ignore the test compares the RequestCtx the requests ran on
 					seen <- c.RequestCtx()
 					return fiber.ErrUnauthorized
 				}
 				defer close(finished)
 				c.Cookie(&fiber.Cookie{Name: "early", Value: "1"})
+				// requestlife:ignore the test compares the RequestCtx the requests ran on
 				held <- c.RequestCtx()
 				<-release
 				c.Cookie(&fiber.Cookie{Name: "session", Value: "late"})
