@@ -21,18 +21,22 @@ func report(pass *analysis.Pass, tr *tracker, released map[*ssa.Function]bool) {
 			continue // the call storing the slice is where the leak shows
 		}
 		for _, s := range tr.sinks(instr) {
-			r.emit(instr.Pos(), tr.leaked(s.val), s)
+			pos := instr.Pos()
+			if s.pos.IsValid() {
+				pos = s.pos
+			}
+			r.emit(pos, tr.leaked(s.val), s)
 		}
 		// Closures handed to a goroutine or a post-handler callback carry
 		// the variables they capture along.
 		switch i := instr.(type) {
 		case *ssa.Go:
 			if !i.Call.IsInvoke() {
-				r.emit(i.Pos(), tr.closureSource(i.Call.Value), sink{w: &witness{kind: escapeGoroutine}, kind: sinkCallback})
+				r.emit(i.Pos(), tr.closureSource(i.Call.Value), sink{w: &witness{kind: escapeGoroutine}, kind: sinkCapture})
 			}
 		case ssa.CallInstruction:
 			if v, label, ok := tr.c.postHandlerCallback(i.Common()); ok {
-				r.emit(i.Pos(), tr.closureSource(v), sink{w: &witness{kind: escapeCallback, label: label}, kind: sinkCallback})
+				r.emit(i.Pos(), tr.closureSource(v), sink{w: &witness{kind: escapeCallback, label: label}, kind: sinkCapture})
 			}
 		default:
 		}
@@ -101,11 +105,13 @@ func (s sink) describe() string {
 		return "passed to a goroutine"
 	case sinkState:
 		return "stored in the application State"
-	default:
+	case sinkCapture:
 		if w.kind == escapeGoroutine {
 			return "captured by a goroutine"
 		}
 		return "captured by " + w.label
+	default:
+		return ""
 	}
 }
 
@@ -116,7 +122,7 @@ func (w *witness) variable() string {
 	case escapeGlobal:
 		return "package-level variable " + w.name
 	case escapeCaptured:
-		return "variable " + w.name + " captured from " + w.label
+		return "variable " + w.name + " captured from " + w.owner
 	default:
 		return ""
 	}

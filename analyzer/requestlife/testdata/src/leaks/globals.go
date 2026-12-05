@@ -15,6 +15,9 @@ var (
 	lastTok     string
 	lastN       int
 	lastAny     any
+	lastRef     ref
+	lastUser    *user
+	users       []*user
 	sink        any
 	cache       = map[string]string{}
 	registry    struct{ body []byte }
@@ -191,5 +194,15 @@ func copyLocalThenFill(c fiber.Ctx) error {
 	local := []*holder{{}}
 	copy(holders, local)
 	local[0].v = c.Get("X-Value") // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in memory reachable from package-level variable holders`
+	return nil
+}
+
+type ref struct{ p *string }
+
+// pointerInCopy copies a struct value whose field points at a local holding
+// request data.
+func pointerInCopy(c fiber.Ctx) error {
+	s := c.Params("id") // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable lastRef`
+	lastRef = ref{p: &s}
 	return nil
 }

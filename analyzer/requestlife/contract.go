@@ -21,6 +21,8 @@ const (
 	requestCtxName = "RequestCtx"
 	responseName   = "Response"
 	hijackName     = "Hijack"
+	queryName      = "Query"
+	uriName        = "URI"
 )
 
 // requestScopedMethods are the fiber.Ctx, fiber.Req and fiber.Res methods
@@ -67,7 +69,7 @@ var requestScopedMethods = map[string]bool{
 	"Path":           true,
 	"Protocol":       true,
 	"Queries":        true,
-	"Query":          true,
+	queryName:        true,
 	"Referer":        true,
 	"Request":        true,
 	requestCtxName:   true,
@@ -75,7 +77,7 @@ var requestScopedMethods = map[string]bool{
 	responseName:     true,
 	"Scheme":         true,
 	"Subdomains":     true,
-	"URI":            true,
+	uriName:          true,
 	"UserAgent":      true,
 }
 
@@ -87,7 +89,7 @@ var requestScopedFuncs = map[string]bool{
 	"DomainParam":  true,
 	"GetReqHeader": true,
 	"Params":       true,
-	"Query":        true,
+	queryName:      true,
 }
 
 // fasthttpPooled are the fasthttp types whose methods return views into the
@@ -103,7 +105,7 @@ var fasthttpPooled = map[string]bool{
 	"RequestHeader":  true,
 	responseName:     true,
 	"ResponseHeader": true,
-	"URI":            true,
+	uriName:          true,
 }
 
 // fasthttpDetached are the methods of the pooled fasthttp types whose results
@@ -132,12 +134,19 @@ var fasthttpDetached = map[string]bool{
 	"Value":                 true,
 }
 
-// substringFuncs return a view into their first argument instead of a copy:
-// trimming, cutting and splitting reslice it, the case conversions return it
-// unchanged when there is nothing to convert, and the unsafe conversions
-// reinterpret it in place. Their results stay request-scoped.
-var substringFuncs = map[string]map[string]bool{
-	"bytes":          nameSet(reslicers),
+// aliasingFuncs return their first argument, a view into it or a wrapper
+// around it instead of a copy: trimming, cutting and splitting reslice it,
+// the case conversions return it unchanged when there is nothing to convert,
+// the unsafe conversions reinterpret it in place, and the context
+// constructors keep it as the parent every Value lookup falls back to. Their
+// results stay request-scoped.
+var aliasingFuncs = map[string]map[string]bool{
+	"bytes": nameSet(reslicers),
+	"context": nameSet([]string{
+		"WithCancel", "WithCancelCause", "WithDeadline", "WithDeadlineCause",
+		"WithTimeout", "WithTimeoutCause", "WithValue", "WithoutCancel",
+	}),
+	"slices":         nameSet([]string{"Clip", "Compact", "CompactFunc", "Delete", "DeleteFunc"}),
 	"strings":        nameSet(reslicers, caseConverters, []string{"Replace", "ReplaceAll"}),
 	utilsPath:        nameSet(caseConverters, []string{"CutByte", "SplitHostPort", "SplitTrimSeq", "Trim", "TrimLeft", "TrimRight", "TrimSpace", "UnsafeBytes", "UnsafeString"}),
 	utilsStringsPath: nameSet(caseConverters, []string{"UnsafeToLower", "UnsafeToUpper"}),
@@ -152,6 +161,34 @@ var reslicers = []string{
 }
 
 var caseConverters = []string{"ToLower", "ToUpper"}
+
+// shallowFuncs copy or iterate over the elements of their first argument
+// without copying what the elements point to. A clone of request strings
+// still references the request buffers, so the result stays request-scoped
+// whenever its elements can reference memory at all.
+var shallowFuncs = map[string]map[string]bool{
+	"maps":   nameSet(containerViews, []string{"Keys"}),
+	"slices": nameSet(containerViews, []string{"Backward", "Sorted", "SortedFunc", "SortedStableFunc"}),
+}
+
+// containerViews are the shallow functions the maps and slices packages
+// share.
+var containerViews = []string{"All", "Clone", "Collect", "Values"}
+
+// bindWriters are the fiber.Bind methods that decode request strings into
+// their argument without copying them: the binders read the request through
+// utils.UnsafeString. Body and the format binders are not listed: JSON, XML,
+// CBOR and MsgPack decoding allocate, and what Body does depends on the
+// content type.
+var bindWriters = map[string]bool{
+	"All":        true,
+	"Cookie":     true,
+	"Form":       true,
+	"Header":     true,
+	queryName:    true,
+	"RespHeader": true,
+	uriName:      true,
+}
 
 func nameSet(lists ...[]string) map[string]bool {
 	set := make(map[string]bool)
@@ -181,7 +218,7 @@ type contract struct {
 	ctx      *types.Interface
 	req      *types.Interface
 	res      *types.Interface
-	carriers map[types.Type]bool // isCarrier memo; checked once per value
+	carriers map[types.Type]bool // isCarrier memo, by type
 }
 
 // newContract looks fiber up in pkg and its transitive imports. It returns
@@ -311,14 +348,43 @@ func fasthttpDerived(call *ssa.CallCommon) (ssa.Value, string, bool) {
 	return receiverValue(call), methodLabel(recv, callee.Name()), true
 }
 
-// substringCall reports whether call returns a view into its first argument,
-// see substringFuncs.
-func substringCall(call *ssa.CallCommon) bool {
+// aliasingCall reports whether call returns its first argument or a view of
+// it, see aliasingFuncs and shallowFuncs.
+func aliasingCall(call *ssa.CallCommon) bool {
 	callee := calledMethod(call)
-	if callee == nil || callee.Pkg() == nil || callee.Signature().Recv() != nil {
+	if callee == nil || callee.Pkg() == nil || callee.Signature().Recv() != nil || len(call.Args) == 0 {
 		return false
 	}
-	return substringFuncs[callee.Pkg().Path()][callee.Name()]
+	path, name := callee.Pkg().Path(), callee.Name()
+	return aliasingFuncs[path][name] || shallowFuncs[path][name] && holdsReferences(call.Signature().Results().At(0).Type())
+}
+
+// copyCall reports whether call copies the elements of its second argument
+// into its first without copying what they point to: the copy builtin, and
+// maps.Copy.
+func copyCall(call *ssa.CallCommon) bool {
+	if len(call.Args) != 2 || !holdsReferences(call.Args[0].Type()) {
+		return false
+	}
+	if builtin, ok := call.Value.(*ssa.Builtin); ok {
+		return builtin.Name() == "copy"
+	}
+	callee := calleeIn(call, "maps")
+	return callee != nil && callee.Name() == "Copy"
+}
+
+// bindCall reports whether call decodes request strings into its argument,
+// see bindWriters, returning the bound argument and a label.
+func bindCall(call *ssa.CallCommon) (ssa.Value, string, bool) {
+	callee := calleeIn(call, fiberPath)
+	if callee == nil || !bindWriters[callee.Name()] || len(call.Args) != 2 {
+		return nil, "", false
+	}
+	recv := receiverType(call, callee)
+	if !pointerTo(recv, fiberPath, "Bind") {
+		return nil, "", false
+	}
+	return call.Args[1], methodLabel(recv, callee.Name()), true
 }
 
 // releaseCall reports whether call opts the context out of pooling, see
@@ -482,6 +548,25 @@ func aliasable(t types.Type) bool {
 			}
 		}
 		return false
+	default:
+		return false
+	}
+}
+
+// holdsReferences reports whether the elements of a slice, map or iterator
+// of type t can reference memory owned by someone else.
+func holdsReferences(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Slice:
+		return aliasable(u.Elem())
+	case *types.Map:
+		return aliasable(u.Key()) || aliasable(u.Elem())
+	case *types.Signature:
+		if !isIterator(t) {
+			return false
+		}
+		yield, ok := u.Params().At(0).Type().Underlying().(*types.Signature)
+		return ok && aliasable(yield.Params())
 	default:
 		return false
 	}

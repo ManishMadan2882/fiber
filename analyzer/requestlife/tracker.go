@@ -27,8 +27,11 @@ type tracker struct {
 	cells    map[ssa.Value][]cellWrite // request-scoped data written into variables and containers
 	cellSeen map[cellKey]bool
 	loadsAt  map[ssa.Value][]loadAt                        // loads by the root they read
+	storesAt map[ssa.Value][]*ssa.Store                    // stores by the root they write
 	kills    map[ssa.Value]map[*ssa.BasicBlock][]overwrite // definite writes by root, per block
 	live     map[cellKey]map[*ssa.BasicBlock]bool          // blocks a write is live into
+
+	enteredFrom map[enteredKey]map[*ssa.BasicBlock]int // runsAfter memo
 
 	escapedRoots map[ssa.Value]*witness // variables and containers that outlive the handler
 	escapedVals  map[ssa.Value]*witness // escaped values with no creating instruction in view
@@ -49,6 +52,8 @@ func newTracker(c *contract, fn *ssa.Function) *tracker {
 		cells:        make(map[ssa.Value][]cellWrite),
 		cellSeen:     make(map[cellKey]bool),
 		loadsAt:      make(map[ssa.Value][]loadAt),
+		storesAt:     make(map[ssa.Value][]*ssa.Store),
+		enteredFrom:  make(map[enteredKey]map[*ssa.BasicBlock]int),
 		kills:        make(map[ssa.Value]map[*ssa.BasicBlock][]overwrite),
 		live:         make(map[cellKey]map[*ssa.BasicBlock]bool),
 		escapedRoots: make(map[ssa.Value]*witness),

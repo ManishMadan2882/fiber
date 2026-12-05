@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"context"
 	"mime/multipart"
+	"time"
 
 	"github.com/valyala/fasthttp"
 )
@@ -26,12 +27,16 @@ type Ctx interface {
 	Body() []byte
 	BodyRaw() []byte
 	CookieNames() []string
+	Deadline() (time.Time, bool)
+	Done() <-chan struct{}
+	Err() error
 	FormFile(key string) (*multipart.FileHeader, error)
 	FullURL() string
 	Get(key string, defaultValue ...string) string
 	GetReqHeaders() map[string][]string
 	GetRespHeader(key string, defaultValue ...string) string
 	Hijack(handler fasthttp.HijackHandler)
+	IPs() []string
 	Method(override ...string) string
 	MultipartForm() (*multipart.Form, error)
 	Next() error
@@ -45,6 +50,7 @@ type Ctx interface {
 	ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc)
 	SendStreamWriter(streamWriter func(*bufio.Writer)) error
 	SendString(body string) error
+	Value(key any) any
 	ctxInternal()
 }
 
@@ -81,6 +87,12 @@ func (s *State) Get(key string) (any, bool) {
 type Bind struct {
 	ctx Ctx
 }
+
+func (b *Bind) Header(out any) error { return nil }
+
+func (b *Bind) Query(out any) error { return nil }
+
+func (b *Bind) JSON(out any) error { return nil }
 
 type GenericType interface {
 	~string | ~[]byte | ~int

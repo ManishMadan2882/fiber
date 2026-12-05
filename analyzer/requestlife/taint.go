@@ -28,7 +28,6 @@ func (s *source) subject() string {
 // fixpoint. Request-scoped data is whatever is reachable from those: a
 // context the code constructed itself, as tests do, manages its own lifetime.
 func (tr *tracker) findTaint() {
-	tr.indexLoads()
 	for _, fn := range tr.funcs {
 		for _, p := range fn.Params {
 			if tr.c.isCarrier(p.Type()) {
@@ -54,9 +53,11 @@ func (tr *tracker) taint(v ssa.Value, src *source) {
 // taintable keeps taint on values that can reference request memory. Errors
 // are exempt even though they are interfaces: the error result next to a
 // request-scoped one carries nothing worth tracking, and flagging a stored
-// error would be noise.
+// error would be noise. So are the cancel functions of a context derived
+// from the Ctx, which never links itself into the Ctx it wraps.
 func taintable(t types.Type) bool {
-	return !types.Identical(t, errorType) && aliasable(t)
+	return !types.Identical(t, errorType) && !isNamed(t, "context", "CancelFunc") &&
+		!isNamed(t, "context", "CancelCauseFunc") && aliasable(t)
 }
 
 var errorType = types.Universe.Lookup("error").Type()
@@ -120,6 +121,8 @@ func (tr *tracker) propagate(v ssa.Value) {
 			if r.X == v {
 				tr.taintContainer(r.Chan, src)
 			}
+		case *ssa.Select:
+			tr.taintSelect(r, v, src)
 		case *ssa.Call:
 			tr.taintCall(r, v, src)
 		default:
@@ -154,6 +157,32 @@ func (tr *tracker) taintClosure(mc *ssa.MakeClosure, bound ssa.Value, src *sourc
 	}
 }
 
+// taintSelect follows v through the cases of a select statement: sending it
+// stores it in the channel, and receiving from it when it is a channel yields
+// request data in the result component of that case.
+func (tr *tracker) taintSelect(sel *ssa.Select, v ssa.Value, src *source) {
+	recv := 0
+	for _, st := range sel.States {
+		if st.Dir == types.SendOnly {
+			if st.Send == v {
+				tr.taintContainer(st.Chan, src)
+			}
+			continue
+		}
+		// The result tuple is (index, recvOk, one value per receive case).
+		index := 2 + recv
+		recv++
+		if st.Chan != v {
+			continue
+		}
+		for _, ref := range *sel.Referrers() {
+			if extract, ok := ref.(*ssa.Extract); ok && extract.Index == index {
+				tr.taint(extract, src)
+			}
+		}
+	}
+}
+
 // taintContainer marks a map, slice or channel as holding request-scoped
 // data. When the container was read from a variable, the variable is tainted
 // too, so other reads of it see the taint.
@@ -165,12 +194,13 @@ func (tr *tracker) taintContainer(v ssa.Value, src *source) {
 }
 
 // taintCall follows request-scoped data through a call: accessors invoked on
-// a request-scoped context or fasthttp object return request memory,
-// functions that reslice their first argument return a view of it, an
-// iterator over request data yields request data, a call handing back a
-// context type for a request-scoped value — c.Req(), app.AcquireCtx(fctx) —
-// keeps it request-scoped, a function literal of the tree receives it in its
-// parameter, and append and copy move references between slices.
+// a request-scoped context or fasthttp object return request memory, binders
+// write it into their argument, functions that alias their first argument
+// return a view of it, an iterator over request data yields request data, a
+// call handing back a context type for a request-scoped value — c.Req(),
+// app.AcquireCtx(fctx) — keeps it request-scoped, a function literal of the
+// tree receives it in its parameter, and append, copy and maps.Copy move
+// references between containers.
 func (tr *tracker) taintCall(call *ssa.Call, v ssa.Value, src *source) {
 	common := call.Common()
 	if recv, label, ok := tr.c.requestScopedCall(common); ok && recv == v {
@@ -181,8 +211,18 @@ func (tr *tracker) taintCall(call *ssa.Call, v ssa.Value, src *source) {
 		tr.taint(call, &source{pos: call.Pos(), label: label, derived: true})
 		return
 	}
-	if substringCall(common) && common.Args[0] == v {
+	if out, label, ok := bindCall(common); ok && common.Args[0] == v {
+		tr.taintBound(out, &source{pos: call.Pos(), label: "data bound by " + label})
+		return
+	}
+	if aliasingCall(common) && common.Args[0] == v {
 		tr.taint(call, src)
+		return
+	}
+	if copyCall(common) {
+		if common.Args[1] == v {
+			tr.taintContainer(common.Args[0], src)
+		}
 		return
 	}
 	if common.Value == v && isIterator(v.Type()) {
@@ -231,31 +271,26 @@ func isIterator(t types.Type) bool {
 	return ok && yield.Results().Len() == 1 && types.Identical(yield.Results().At(0).Type(), types.Typ[types.Bool])
 }
 
-// taintBuiltin handles append and copy. append may alias its first argument,
-// and appending reference-typed elements stores them in the result; both
-// keep the data request-scoped. Appending or copying plain bytes copies them
-// out of request memory and is a sanitizer.
+// taintBuiltin handles append, which may alias its first argument and
+// stores reference-typed elements in the result; both keep the data
+// request-scoped. Appending plain bytes copies them out of request memory
+// and is a sanitizer.
 func (tr *tracker) taintBuiltin(call *ssa.Call, v ssa.Value, src *source) {
 	builtin, ok := call.Call.Value.(*ssa.Builtin)
-	if !ok {
-		return
-	}
-	switch builtin.Name() {
-	case "append":
-		if call.Call.Args[0] == v || refElements(call.Type()) {
-			tr.taint(call, src)
-		}
-	case "copy":
-		if call.Call.Args[1] == v && refElements(call.Call.Args[0].Type()) {
-			tr.taintContainer(call.Call.Args[0], src)
-		}
-	default:
+	if ok && builtin.Name() == "append" && (call.Call.Args[0] == v || holdsReferences(call.Type())) {
+		tr.taint(call, src)
 	}
 }
 
-func refElements(t types.Type) bool {
-	slice, ok := t.Underlying().(*types.Slice)
-	return ok && aliasable(slice.Elem())
+// taintBound records request data a binder decoded into the variable out
+// points to. The argument is usually boxed in an interface on the way.
+func (tr *tracker) taintBound(out ssa.Value, src *source) {
+	for operand := aliasOf(out); operand != nil; operand = aliasOf(out) {
+		out = operand
+	}
+	if _, ok := out.Type().Underlying().(*types.Pointer); ok {
+		tr.taintCells(out, "", nil, src)
+	}
 }
 
 // leaked returns the source of the request data v carries out of the

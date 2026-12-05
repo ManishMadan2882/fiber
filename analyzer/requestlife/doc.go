@@ -33,8 +33,11 @@
 // plus Bind, Redirect and fasthttp.RequestCtx) and extends to everything
 // obtained from them: the results of the context methods and package
 // accessors (fiber.Query, fiber.Params, ...) that document their result as
-// only valid within the handler, and the views strings.TrimPrefix,
-// bytes.Split and similar functions take of such results. Results of pooled
+// only valid within the handler, the strings c.Bind().Query, Header, URI and
+// the other request binders decode into their argument, the views
+// strings.TrimPrefix, bytes.Split and similar functions take of such
+// results, shallow copies such as slices.Clone and maps.Copy, and contexts
+// derived from the Ctx with context.WithTimeout and friends. Results of pooled
 // fasthttp types such as *fasthttp.Request are tracked when the receiver is
 // request-scoped, so c.Request().Body() is recognized while the same types
 // used by fiber's HTTP client are not. A context the code constructs itself,
@@ -45,7 +48,9 @@
 // utils.CopyString or fmt.Sprintf. String concatenation is treated as a copy
 // too, which it is unless every other operand is empty at run time.
 // Assigning the copy back to the same variable or field in the same function
-// (id = strings.Clone(id)) clears it from that point on. The Immutable
+// (id = strings.Clone(id)) clears it from that point on, including for a
+// variable published after the copy; slice and map elements are not tracked
+// that finely. The Immutable
 // setting makes the values safe at run time, but configuration is invisible
 // to the analyzer: copy explicitly instead. Methods that already return
 // detached or app-owned data (Method, BaseURL, FullURL, CookieNames, Route,
@@ -65,11 +70,15 @@
 // parameter's type carries the contract; a plain string or []byte parameter
 // does not, so a separate helper that stores its argument in a global is not
 // reported.
-// Writes through pointer parameters, stores into method-based containers
-// (sync.Map, caches) and retention by unknown callbacks (time.AfterFunc,
-// custom worker pools) are likewise not proven and not reported. A call the
-// analyzer does not model is assumed to return fresh data, so a function
-// outside the modeled set that returns part of its input hides the leak.
+//
+// Writes through pointer parameters are not tracked either, which includes
+// the receiver of a handler written as a method: s.last = c.Params("id") is
+// not reported, while stores to globals and hand-offs to goroutines in the
+// same method are. Stores into method-based containers (sync.Map, caches)
+// and retention by unknown callbacks (time.AfterFunc, custom worker pools)
+// are likewise not proven and not reported. A call the analyzer does not
+// model is assumed to return fresh data, so a function outside the modeled
+// set that returns part of its input hides the leak.
 //
 // Synchronization is not modeled either: request data handed to a goroutine
 // is reported even when the handler waits for the goroutine before

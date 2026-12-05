@@ -9,6 +9,8 @@ import (
 	fiber "github.com/gofiber/fiber/v3"
 )
 
+type user struct{ name string }
+
 type job struct {
 	id   string
 	body []byte
@@ -125,4 +127,25 @@ func capturedCleanField(c fiber.Ctx) error {
 	j.body = c.Body()
 	go func() { lastTok = j.id }()
 	return c.SendString(string(j.body))
+}
+
+// publishedAfterClone copies the field before the variable escapes, so the
+// request data never leaves the handler.
+func publishedAfterClone(c fiber.Ctx) error {
+	u := user{name: c.Params("name")}
+	u.name = strings.Clone(u.name)
+	lastUser = &u
+	p := &user{name: c.Params("name")}
+	p.name = strings.Clone(p.name)
+	users = append(users, p)
+	return nil
+}
+
+// publishedBeforeWrite publishes the variable first: the write that follows
+// lands in shared memory.
+func publishedBeforeWrite(c fiber.Ctx) error {
+	u := &user{}
+	users = append(users, u)
+	u.name = c.Params("name") // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in memory reachable from package-level variable users`
+	return nil
 }

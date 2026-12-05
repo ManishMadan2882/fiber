@@ -4,6 +4,8 @@ package leaks
 
 import (
 	"bytes"
+	"maps"
+	"slices"
 	"strings"
 
 	fiber "github.com/gofiber/fiber/v3"
@@ -74,4 +76,37 @@ func ownedCtx(newCtx func() fiber.Ctx) {
 	go func() {
 		_ = ctx.Body()
 	}()
+}
+
+// boundValues decodes request strings into variables: the query and header
+// binders keep them pointing into the request, JSON decoding copies.
+func boundValues(c fiber.Ctx) error {
+	m := map[string]string{}
+	if err := c.Bind().Query(&m); err != nil {
+		return err
+	}
+	cache = m // want `data bound by \(\*fiber\.Bind\)\.Query escapes the handler: stored in package-level variable cache`
+	var h struct{ Token string }
+	if err := c.Bind().Header(&h); err != nil {
+		return err
+	}
+	lastTok = h.Token // want `data bound by \(\*fiber\.Bind\)\.Header escapes the handler: stored in package-level variable lastTok`
+	var body struct{ Name string }
+	if err := c.Bind().JSON(&body); err != nil {
+		return err
+	}
+	lastTok = body.Name
+	return nil
+}
+
+// shallowClones copies containers of request strings without copying the
+// strings themselves.
+func shallowClones(c fiber.Ctx) error {
+	ids = slices.Clone(c.IPs()) // want `result of \(fiber\.Ctx\)\.IPs escapes the handler: stored in package-level variable ids`
+	for k := range maps.Keys(c.Queries()) {
+		lastTok = k // want `result of \(fiber\.Ctx\)\.Queries escapes the handler: stored in package-level variable lastTok`
+	}
+	maps.Copy(cache, c.Queries()) // want `result of \(fiber\.Ctx\)\.Queries escapes the handler: stored in package-level variable cache`
+	lastBody = slices.Clone(c.Body())
+	return nil
 }

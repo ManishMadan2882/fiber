@@ -1,7 +1,9 @@
 package leaks
 
 import (
+	"context"
 	"sync"
+	"time"
 
 	fiber "github.com/gofiber/fiber/v3"
 )
@@ -99,4 +101,35 @@ func capturedSlice(c fiber.Ctx) error {
 	}()
 	tokens = append(tokens, c.Params("id"))
 	return c.Next()
+}
+
+// derivedContext hands a context derived from the Ctx to a goroutine: its
+// Value lookups still reach the pooled Ctx. The cancel function holds
+// nothing of the request.
+func derivedContext(c fiber.Ctx) error {
+	ctx, cancel := context.WithTimeout(c, time.Second)
+	defer cancel()
+	go worker(ctx) // want `fiber\.Ctx escapes the handler: passed to a goroutine`
+	go func() {
+		<-time.After(time.Second)
+		cancel()
+	}()
+	return nil
+}
+
+func worker(context.Context) {}
+
+func selectCases(c fiber.Ctx, done chan struct{}) error {
+	ch := make(chan string, 1)
+	ch <- c.Params("id")
+	select {
+	case v := <-ch:
+		lastTok = v // want `result of \(fiber\.Ctx\)\.Params escapes the handler: stored in package-level variable lastTok`
+	case <-done:
+	}
+	select {
+	case tokenCh <- c.Get("X-Token"): // want `result of \(fiber\.Ctx\)\.Get escapes the handler: sent on a channel reachable from package-level variable tokenCh`
+	default:
+	}
+	return nil
 }

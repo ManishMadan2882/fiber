@@ -60,6 +60,18 @@ var retainSafeFuncs = map[string]bool{
 	"Locals": true,
 }
 
+// bindCopiers are the fiber.Bind methods taking a destination that do not
+// leave it pointing into the request: the format decoders allocate, Body
+// dispatches on the content type, and Custom runs a caller-registered binder.
+var bindCopiers = map[string]bool{
+	"Body":    true,
+	"CBOR":    true,
+	"Custom":  true,
+	"JSON":    true,
+	"MsgPack": true,
+	"XML":     true,
+}
+
 var loadFiber = sync.OnceValues(func() (*types.Package, error) {
 	pkgs, err := packages.Load(&packages.Config{Mode: packages.NeedName | packages.NeedTypes}, fiberPath)
 	if err != nil {
@@ -148,5 +160,36 @@ func Test_RequestScopedFuncs_MatchFiberAPI(t *testing.T) {
 	for name, sig := range funcs {
 		require.True(t, requestScopedFuncs[name] || retainSafeFuncs[name] || !needsEntry(c, sig),
 			"fiber function %s takes a Ctx and returns data the analyzer cannot classify: add it to requestScopedFuncs if its result aliases request memory, or to retainSafeFuncs otherwise", name)
+	}
+}
+
+// Test_BindWriters_MatchFiberAPI classifies every fiber.Bind method that
+// decodes into a destination argument.
+func Test_BindWriters_MatchFiberAPI(t *testing.T) {
+	t.Parallel()
+	pkg, _ := fiberContract(t)
+	bind := types.NewPointer(pkg.Scope().Lookup("Bind").Type())
+	decoders := make(map[string]bool)
+	methods := types.NewMethodSet(bind)
+	for i := range methods.Len() {
+		fn, ok := methods.At(i).Obj().(*types.Func)
+		if !ok || !fn.Exported() {
+			continue
+		}
+		params := fn.Signature().Params()
+		if last := params.Len() - 1; last >= 0 && types.IsInterface(params.At(last).Type()) {
+			decoders[fn.Name()] = true
+		}
+	}
+	for name := range bindWriters {
+		require.True(t, decoders[name], "bindWriters lists %s, which is not a fiber.Bind decoder", name)
+		require.False(t, bindCopiers[name], "%s is listed as both writer and copier", name)
+	}
+	for name := range bindCopiers {
+		require.True(t, decoders[name], "bindCopiers lists %s, which is not a fiber.Bind decoder", name)
+	}
+	for name := range decoders {
+		require.True(t, bindWriters[name] || bindCopiers[name],
+			"fiber.Bind method %s decodes into its argument: add it to bindWriters if the decoded strings alias the request, or to bindCopiers otherwise", name)
 	}
 }

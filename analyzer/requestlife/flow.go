@@ -36,12 +36,23 @@ type overwrite struct {
 	pos  int
 }
 
-func (tr *tracker) indexLoads() {
+// indexAccesses records the loads and stores of each root, which both
+// passes look up by root.
+func (tr *tracker) indexAccesses() {
 	for _, instr := range tr.instrs {
-		if load, ok := instr.(*ssa.UnOp); ok && load.Op == token.MUL {
-			for _, loc := range tr.locations(load.X) {
-				tr.loadsAt[loc.root] = append(tr.loadsAt[loc.root], loadAt{load: load, path: loc.path})
+		switch i := instr.(type) {
+		case *ssa.UnOp:
+			if i.Op != token.MUL {
+				continue
 			}
+			for _, loc := range tr.locations(i.X) {
+				tr.loadsAt[loc.root] = append(tr.loadsAt[loc.root], loadAt{load: i, path: loc.path})
+			}
+		case *ssa.Store:
+			for _, loc := range tr.locations(i.Addr) {
+				tr.storesAt[loc.root] = append(tr.storesAt[loc.root], i)
+			}
+		default:
 		}
 	}
 }
@@ -258,27 +269,72 @@ func (tr *tracker) runsAfter(from, to ssa.Instruction, root ssa.Value) bool {
 	if !ok {
 		return true
 	}
-	// scan reports whether blk leads on to its successors, and records
-	// reaching to.
-	found := false
-	scan := func(instrs []ssa.Instruction) bool {
-		for _, instr := range instrs {
-			switch instr {
-			case to:
-				found = true
-				return false
-			case alloc:
-				return false
-			default:
-			}
-		}
+	b := from.Block()
+	stop := len(b.Instrs)
+	if alloc.Block() == b && tr.pos[alloc] > tr.pos[from] {
+		stop = tr.pos[alloc]
+	}
+	if to.Block() == b && tr.pos[to] > tr.pos[from] && tr.pos[to] < stop {
 		return true
 	}
-	b := from.Block()
-	if scan(b.Instrs[tr.pos[from]+1:]) {
-		forEachSuccessor(b, func(blk *ssa.BasicBlock) bool { return !found && scan(blk.Instrs) })
+	if stop < len(b.Instrs) {
+		return false
 	}
-	return found
+	limit, ok := tr.entered(b, alloc)[to.Block()]
+	return ok && tr.pos[to] < limit
+}
+
+// entered returns the blocks control can enter after leaving b without
+// running alloc, each with the position execution reaches in it: alloc's,
+// or the end of the block.
+func (tr *tracker) entered(b *ssa.BasicBlock, alloc *ssa.Alloc) map[*ssa.BasicBlock]int {
+	key := enteredKey{block: b, alloc: alloc}
+	if limits, ok := tr.enteredFrom[key]; ok {
+		return limits
+	}
+	limits := make(map[*ssa.BasicBlock]int)
+	forEachSuccessor(b, func(blk *ssa.BasicBlock) bool {
+		limits[blk] = len(blk.Instrs)
+		if alloc.Block() == blk {
+			limits[blk] = tr.pos[alloc]
+			return false
+		}
+		return true
+	})
+	tr.enteredFrom[key] = limits
+	return limits
+}
+
+type enteredKey struct {
+	block *ssa.BasicBlock
+	alloc *ssa.Alloc
+}
+
+// published reports whether the request data store writes into loc is in
+// place when the variable is published at the instruction at, or is written
+// after it: a copy assigned over it before the variable escapes means the
+// data never leaves the handler. A nil at stands for a variable that
+// outlives the handler from the start.
+func (tr *tracker) published(store *ssa.Store, loc location, at ssa.Instruction) bool {
+	if at == nil || !definite(store, loc) {
+		return true
+	}
+	if tr.runsAfter(at, store, loc.root) {
+		return true
+	}
+	// What the taint pass recorded for the store takes precedence: a whole
+	// value copied in is only as request-scoped as the fields it carried.
+	writes := []cellWrite{{store: store, path: loc.path}}
+	var recorded []cellWrite
+	for _, w := range tr.cells[loc.root] {
+		if w.store == store {
+			recorded = append(recorded, w)
+		}
+	}
+	if len(recorded) > 0 {
+		writes = recorded
+	}
+	return slices.ContainsFunc(writes, func(w cellWrite) bool { return tr.visible(w, at, loc.root) })
 }
 
 // forEachSuccessor visits the blocks reachable from b — b itself only when a
