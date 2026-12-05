@@ -10,8 +10,8 @@ import (
 
 // report emits a diagnostic for each value of request data that reaches an
 // escaped location.
-func report(pass *analysis.Pass, tr *tracker, released map[*ssa.Function]bool) {
-	r := reporter{pass: pass, seen: make(map[reportKey]bool)}
+func report(pass *analysis.Pass, tr *tracker, released map[*ssa.Function]bool, markers []*ignore) {
+	r := reporter{pass: pass, seen: make(map[reportKey]bool), markers: markers}
 	for _, instr := range tr.instrs {
 		if released[instr.Parent()] {
 			continue
@@ -58,8 +58,9 @@ type reportKey struct {
 }
 
 type reporter struct {
-	pass *analysis.Pass
-	seen map[reportKey]bool
+	pass    *analysis.Pass
+	seen    map[reportKey]bool
+	markers []*ignore
 }
 
 func (r *reporter) emit(pos token.Pos, src *source, s sink) {
@@ -71,6 +72,9 @@ func (r *reporter) emit(pos token.Pos, src *source, s sink) {
 		return
 	}
 	r.seen[key] = true
+	if silences(r.markers, pos) {
+		return
+	}
 	diag := analysis.Diagnostic{
 		Pos:     pos,
 		Message: src.subject() + " escapes the handler: " + s.describe(),

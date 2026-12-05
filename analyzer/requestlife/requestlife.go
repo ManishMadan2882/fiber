@@ -39,6 +39,14 @@ func run(pass *analysis.Pass) (any, error) {
 	if !ok {
 		return nil, errNoSSA
 	}
+	markers := ignores(pass)
+	defer func() {
+		for _, m := range markers {
+			if !m.used {
+				pass.Reportf(m.pos, "this requestlife:ignore marker silences nothing; delete it")
+			}
+		}
+	}()
 	c := newContract(pass.Pkg)
 	if c == nil {
 		return nil, nil //nolint:nilnil // no fiber or fasthttp in view
@@ -57,7 +65,7 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 		tr.findEscapes()
 		tr.findTaint()
-		report(pass, tr, released)
+		report(pass, tr, released, markers)
 	}
 	return nil, nil //nolint:nilnil // the analyzer has no result
 }
