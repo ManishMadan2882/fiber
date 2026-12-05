@@ -344,10 +344,14 @@ func stateSet(call *ssa.CallCommon) ([]ssa.Value, bool) {
 	if callee == nil || callee.Name() != "Set" || !pointerTo(receiverType(call, callee), fiberPath, "State") {
 		return nil, false
 	}
-	if len(call.Args) == 3 {
-		return call.Args[1:], true
+	args := call.Args
+	if mc, ok := call.Value.(*ssa.MakeClosure); !ok || !isBoundMethod(mc) {
+		args = args[1:]
 	}
-	return nil, false
+	if len(args) != 2 {
+		return nil, false
+	}
+	return args, true
 }
 
 // postHandlerCallback returns the callback of a stream writer or hijack

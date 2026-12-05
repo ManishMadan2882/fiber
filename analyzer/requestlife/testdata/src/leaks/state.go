@@ -24,3 +24,9 @@ func stateCopiedValue(c fiber.Ctx) error {
 	c.App().State().Set("method", c.Method())
 	return c.Next()
 }
+
+func stateMethodValue(c fiber.Ctx) error {
+	set := c.App().State().Set
+	set("token", c.Get("Authorization")) // want `result of \(fiber\.Ctx\)\.Get escapes the handler: stored in the application State`
+	return c.Next()
+}
